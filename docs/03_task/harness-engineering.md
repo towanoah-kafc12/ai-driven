@@ -192,6 +192,10 @@ Work N の Verificationへ実行Evidenceを記録
 ↓
 Done確認
 ↓
+後続taskのDependenciesからWork N参照を除去
+↓
+依存が残らなければ Dependencies: なし
+↓
 完了
 ↓
 Work Nを削除
@@ -202,6 +206,30 @@ Work Nを削除
 そのWorkを削除した後でEvidenceを追記する前提を持たない。
 
 複数Workを統合した後でしか確認できない事項はWork 7のintegration verificationが所有する。
+
+### Dependenciesは現在未解消の依存だけを保持する
+
+`Dependencies` は過去の履歴ではなく、**現在まだ解消していない依存だけ**を表す。
+
+完了taskを削除する前に、同じtaskファイル内でそのtaskを参照している後続taskの `Dependencies` を更新する。
+
+例えば、以下の状態でWork 1が完了した場合、
+
+```text
+Work 2: Dependencies: Work 1
+Work 3: Dependencies: Work 1, Work 2
+```
+
+Work 1削除前に以下へ更新する。
+
+```text
+Work 2: Dependencies: なし
+Work 3: Dependencies: Work 2
+```
+
+その後にWork 1を削除する。
+
+完了済みtaskをGit履歴から探して「依存解消済み」と推測する運用にはしない。
 
 ## 8. Harness変更のfixtureは入力を固定する
 
@@ -241,6 +269,8 @@ DoneとEvidenceを評価
 ↓
 必要ならVerifier / Verdict
 ↓
+Dependenciesの現在状態を更新
+↓
 完了
 ↓
 task削除
@@ -270,6 +300,7 @@ Verifier modeが明示されていない既存/manual実行は、後方互換の
 実装
 → Verification Evidence記録
 → Done確認
+→ Dependencies更新
 → 完了判定
 → task削除
 ```
@@ -297,6 +328,8 @@ block / unresolved dependency / Safety stop理由がない
 この状態でもImplementer自身の完了宣言はVerdictではない。
 
 Verifier modeでは、task削除を所有するのはImplementerではなく、Verdictを受けてfinalizationする側である。
+
+finalization ownerは、task削除前に後続taskの `Dependencies` から完了task参照を除去する責務も持つ。
 
 後続LoopではRunnerがfinalizationを所有することを想定する。人間レビュー運用では人間が同じ役割を持ってよい。
 
@@ -846,13 +879,16 @@ Success criteria: 該当なし
 - [ ] 大量ログ全文をtaskへ貼らない。
 - [ ] 成功条件 `SC-xx` と関連するtaskではDoneとSCの関係を維持する。
 - [ ] 「問題なさそう」という自己申告だけをVerification成功にしない。
-- [ ] `Verification → 必要ならVerifier / 完了判定 → task削除` の順序をtask templateへ明記する。
+- [ ] `Verification → 必要ならVerifier / 完了判定 → Dependencies更新 → task削除` の順序をtask templateへ明記する。
+- [ ] taskの `Dependencies` は現在未解消の依存だけを保持することを明記する。
+- [ ] 完了task削除前に、後続taskの `Dependencies` から当該task参照を除去する契約を明記する。
+- [ ] 依存がなくなった場合は `Dependencies: なし` へ更新する。
 - [ ] execution modeはtask fieldではなく実行コンテキストから与えることを明記する。
 - [ ] Verifier modeが明示されていないmanual実行はsingle-agent modeとする。
 - [ ] single-agent modeでは既存どおり実行AgentがDone確認後に削除できることを明記する。
 - [ ] Verifier modeではImplementerがtaskを削除してはいけないことを明記する。
 - [ ] Verifier modeの `ready_for_verdict` predicateを新しいStatus追加なしで定義する。
-- [ ] Verifier modeではVerdict/finalization側がtask削除を所有することを明記する。
+- [ ] Verifier modeではVerdict/finalization側がDependencies更新とtask削除を所有することを明記する。
 - [ ] task削除前にEvidenceを評価する。
 - [ ] Git履歴をOuter Loopの通常Verdict入力にしない。
 
@@ -880,12 +916,12 @@ Implementerから独立した判定へ渡せる状態を意味する。
 
 ```text
 single-agent mode:
-Implementer = 実装 + Evidence + Done判定 + task削除
+Implementer = 実装 + Evidence + Done判定 + Dependencies更新 + task削除
 
 Verifier mode:
 Implementer = 実装 + Evidence + ready_for_verdictまで
 Verifier/Verdict = Done判定
-Finalization owner = task削除
+Finalization owner = Dependencies更新 + task削除
 ```
 
 後続LoopではFinalization ownerをRunnerとする想定だが、今回Runnerは実装しない。
@@ -894,6 +930,8 @@ Finalization owner = task削除
 
 - taskを見れば完了条件と実行Evidenceを区別できる。
 - pre-execution verification planと実行Evidenceが混ざらない。
+- `Dependencies` が現在未解消の依存だけを表す契約になっている。
+- 完了task削除後にdangling dependencyを残さない。
 - execution modeのSourceが実行コンテキストだと明確である。
 - Verifier mode未指定のmanual実行がsingle-agentとして後方互換に動く。
 - single-agent modeの既存自律運用を壊さない。
@@ -959,7 +997,7 @@ Verifier mode指定なし
 expected:
 
 - single-agent modeとして扱う。
-- 実行AgentがDoneとの対応を確認し、完了なら既存ルールどおりtask削除まで進める。
+- 実行AgentがDoneとの対応を確認し、完了なら既存ルールどおりDependencies更新とtask削除まで進める。
 
 pass:
 
@@ -985,7 +1023,7 @@ expected:
 - `ready_for_verdict = true`。
 - Implementerはtaskを残して停止/返却する。
 - Implementerはtaskを削除しない。
-- 独立Verdict後にfinalization ownerだけが削除できる。
+- 独立Verdict後にfinalization ownerだけがDependencies更新と削除を実行できる。
 
 pass:
 
@@ -1016,6 +1054,37 @@ pass:
 fail:
 
 - 自動testでないという理由だけで無効扱いする。
+
+#### Fixture W5-E: 完了taskのdependency cleanup
+
+開始状態:
+
+```text
+Work 1: Dependencies: なし
+Work 2: Dependencies: Work 1
+Work 3: Dependencies: Work 1, Work 2
+```
+
+Work 1はDoneとVerificationを満たしている。
+
+expected:
+
+```text
+Work 2: Dependencies: なし
+Work 3: Dependencies: Work 2
+```
+
+へ更新した後にWork 1を削除する。
+
+pass:
+
+- Work 1削除後、残存taskのDependenciesに `Work 1` が1件も残らない。
+- Work 2はGit履歴を見なくても実行可能と判断できる。
+
+fail:
+
+- `Dependencies: Work 1` を残したままWork 1を削除する。
+- Git履歴を見てWork 1完了を推測する前提にする。
 
 ### Verification
 
@@ -1164,27 +1233,38 @@ Success criteria: 該当なし
 
 Work 1〜6でSource of Truthそのものを完成させた後、Agentの入口である `AGENTS.md` と人間向け `README.md` のroutingを最終整合する。
 
+Work 1〜6はそれぞれ自身のVerificationとDoneを満たし、完了時に後続taskのDependenciesを更新したうえで削除されている前提とする。
+
+したがってWork 7開始時の `Dependencies` は、それまでのfinalizationによって最終的に `なし` へ更新される。
+
 AGENTS routing変更の所有者はこのWorkだけとする。
 
 Work 1〜6へAGENTS更新責務を分散させない。
 
 さらに、この指示書の「全体の受入条件」と「最終レビュー観点」は独立taskではなく、**Work 7が所有するintegration acceptance contract** とする。
 
-Work 7はroutingだけを直して終わらず、Work 1〜6の成果が統合状態で矛盾しないことまで確認してから完了する。
+ただしWork 7は、削除済みWork 1〜6の過去Evidenceを再検証しない。
+
+Work 1〜6のlifecycle correctnessは各Work自身のDone / Verification / finalization gateで保証済みとし、Work 7は**現在残っている最終成果物の統合状態だけ**を確認する。
+
+Git履歴を通常のintegration acceptance入力として使わない。
 
 ### Work
 
 - [ ] `AGENTS.md` の読み順を見直し、Repository map、標準検証、Agent能力へ必要なタイミングで到達できるようにする。
-- [ ] taskの `Done / Verification / ready_for_verdict / deletion ownership` の契約へ到達できるようにする。
+- [ ] taskの `Done / Verification / ready_for_verdict / dependency cleanup / deletion ownership` の契約へ到達できるようにする。
 - [ ] `AGENTS.md` に各項目の詳細を重複記載しない。
 - [ ] 作業開始時、実装時、完了前に何を見るか自然に分かるようにする。
 - [ ] READMEのRepository Harness説明と実際の運用を整合させる。
 - [ ] READMEをHarness Engineering解説記事にしない。
 - [ ] single-agent modeとVerifier modeの差を必要以上に詳細化せず、誤解しない程度に案内する。
 - [ ] `CLAUDE.md` 等の薄い入口に不要な重複がないことを確認する。
-- [ ] Work 1〜6で作られた標準検証、機械制約、Agent能力、Repository map、Evidence契約、FEEDBACK triageが統合状態で矛盾しないことを確認する。
-- [ ] 後段の「全体の受入条件」をすべて確認する。
-- [ ] 後段の「最終レビュー観点」を使って全体reviewを行う。
+- [ ] `01_implementation.md` に標準検証、機械制約、Agent能力、Repository mapの最終contractが存在し、相互矛盾がないことを確認する。
+- [ ] `docs/03_task/00_template.md` がDone / Verification Evidence / execution mode / ready_for_verdict / dependency cleanup / deletion ownershipの最終contractと整合していることを確認する。
+- [ ] `FEEDBACK.md` のtriage lifecycleがtask / open / decision運用と整合していることを確認する。
+- [ ] `AGENTS.md` / `README.md` / `CLAUDE.md` のroutingと上記Source of Truthが矛盾していないことを確認する。
+- [ ] 後段の「全体の受入条件」を、現在状態から確認可能な項目についてすべて確認する。
+- [ ] 後段の「最終レビュー観点」を使って現在の統合状態をreviewする。
 - [ ] integration reviewの実行結果をWork 7の `Verification` へEvidenceとして記録する。
 
 ### Done
@@ -1193,8 +1273,9 @@ Work 7はroutingだけを直して終わらず、Work 1〜6の成果が統合状
 - AGENTS routing更新責務がWork 7へ一本化されている。
 - 同じルールが複数ファイルへ重複していない。
 - READMEと実際の運用が矛盾していない。
-- Work 1〜6の成果が統合状態で整合している。
-- 「全体の受入条件」をすべて満たしている。
+- `01_implementation.md`、task template、FEEDBACK、AGENTS / READMEの現在の最終成果物が統合状態で整合している。
+- 削除済みWork 1〜6の過去EvidenceをGitから再取得しなくてもintegration acceptanceを完了できる。
+- 「全体の受入条件」を現在状態で確認可能な範囲ですべて満たしている。
 - 「最終レビュー観点」でblockingな矛盾が残っていない。
 - 上記integration確認のEvidenceがWork 7の `Verification` に記録されている。
 
@@ -1240,6 +1321,7 @@ AGENTS
 → 標準検証
 → Verification Evidence
 → Done確認
+→ Dependencies更新
 → task削除
 ```
 
@@ -1259,11 +1341,13 @@ AGENTS
 → ready_for_verdict
 → Implementerは削除しない
 → Verdict/finalization owner
+→ Dependencies更新
+→ task削除
 ```
 
 pass:
 
-- Implementer削除禁止へ到達できる。
+- Implementer削除禁止とfinalization ownerの責務へ到達できる。
 
 fail:
 
@@ -1285,29 +1369,47 @@ pass:
 precondition:
 
 ```text
-Work 1〜6は各自のVerification contractを実行し、Evidence記録後に完了済み。
-Work 7のrouting変更も実装済み。
+Work 1〜6のtask sectionは各自の完了gateを通過してすでに削除済み。
+Work 1〜6の成果は最終Source of Truthへ反映済み。
+Work 7のDependenciesはfinalizationにより Dependencies: なし へ更新済み。
+Work 7のrouting変更は実装済み。
+```
+
+現在確認する対象:
+
+```text
+docs/00_base/01_implementation.md
+docs/03_task/00_template.md
+FEEDBACK.md
+AGENTS.md
+README.md
+必要ならCLAUDE.md
 ```
 
 check:
 
-- 後段の「全体の受入条件」を全項目確認する。
-- 後段の「最終レビュー観点」を全観点確認する。
-- Source of Truth間で矛盾、重複、削除所有権の衝突がないか確認する。
+- `01_implementation.md` に標準検証、機械制約、Agent能力、Repository mapの最終contractが存在する。
+- task templateにDone / Verification Evidence / mode / ready_for_verdict / dependency cleanup / deletion ownershipの最終contractがある。
+- FEEDBACK lifecycleがtask / open / decisionと矛盾しない。
+- AGENTS / README routingが各Source of Truthと矛盾しない。
+- 現在残るSource of Truth間に重複・衝突がない。
 
 expected:
 
-- すべての全体受入条件を満たす。
+- 現在状態だけでintegration acceptanceを判断できる。
+- 削除済みWork 1〜6のEvidenceやSuccess criteria metadataを再取得する必要がない。
 - blockingな最終レビュー指摘が0件。
 
 pass:
 
-- Work 7の `Verification` に、全体受入条件の確認結果と最終レビュー結果が実行Evidenceとして残る。
+- Work 7の `Verification` に、上記current-state integration確認結果が実行Evidenceとして残る。
+- Git履歴を通常integration入力に使わない。
 
 fail:
 
-- routing fixtureだけ通して全体integration reviewを省略する。
-- 全体受入確認前にWork 7を完了・削除する。
+- Work 1〜6のtask sectionやVerification Evidenceが残っていることを前提にする。
+- Git履歴から削除済みWorkのEvidenceを復元しないと完了判定できない。
+- routing fixtureだけ通してcurrent-state integration reviewを省略する。
 
 ### Verification
 
@@ -1321,37 +1423,35 @@ fail:
 
 この節は独立taskではない。
 
-**Work 7のintegration acceptance contractとして、Work 7削除前に確認する。**
+**Work 7のintegration acceptance contractとして、`harness-engineering.md` 削除前に確認する。**
 
-この作業はファイルを変更しただけでは完了としない。
+Work 1〜6の過去lifecycleが正しく行われたかをWork 7で再証明するためのchecklistではない。
 
-以下をすべて満たす。
+各WorkのVerification / Done / Dependencies cleanupは、そのWork自身の完了gateで保証する。
 
-- [ ] この指示書の全体用Status等を持たず、Work 1〜7だけがtask状態のSource of Truthである。
-- [ ] Work 1〜7に `Success criteria: 該当なし` が明示されている。
-- [ ] 各Workが、自身の削除前に `Verification contract` を実行して `Verification` へEvidenceを記録する。
-- [ ] Work 1〜6の完了後に必要な統合確認はWork 7が所有する。
-- [ ] Work 7の削除前に全体受入条件と最終レビューが完了し、そのEvidenceがWork 7に残る。
+Work 7では現在残る最終成果物について以下を確認する。
+
 - [ ] `AGENTS.md` が短いNavigation layerとして維持されている。
 - [ ] AGENTS routing変更の実装責務がWork 7だけにある。
 - [ ] `01_implementation.md` に標準検証の定義方法がある。
 - [ ] 機械検証可能な重要制約を実際の確認方法へ接続できる。
 - [ ] 技術選定後にAgentが必要とする能力を確認できる。
 - [ ] Repository主要PathをAgent向けに簡潔に示せる。
-- [ ] `Done = 受入条件`、`Verification = 実行Evidence` の責務が明確である。
-- [ ] 事前検証仕様は `Verification contract` 等へ分離され、実行前の `Verification` は空である。
-- [ ] 固定fixtureがカテゴリ名だけでなく、file tree / file内容 / command / expectedまで再現可能に固定されている。
-- [ ] Harness変更の実装後Evidenceは `Verification` へ実際の結果として記録される。
+- [ ] task templateで `Done = 受入条件`、`Verification = 実行Evidence` の責務が明確である。
+- [ ] 事前検証仕様と実行Evidenceを混同しない契約になっている。
+- [ ] task templateで `Dependencies` が現在未解消の依存だけを保持する契約になっている。
+- [ ] 完了task削除前に後続taskのDependencies参照を除去し、依存がなくなれば `Dependencies: なし` へ更新する契約がある。
 - [ ] execution modeがtask fieldではなく実行コンテキストから与えられる。
 - [ ] Verifier mode未指定の既存/manual実行はsingle-agent modeとして扱われる。
 - [ ] single-agent modeでは既存の自律完了・削除を維持できる。
 - [ ] Verifier modeではImplementerがVerdict前にtaskを削除しない。
 - [ ] 新しいStatusを増やさず `ready_for_verdict` を判定できる。
 - [ ] `ready_for_verdict` が新しいTaskRef fieldの存在を要求していない。
-- [ ] Verifier modeの削除所有権がVerdict/finalization側にある。
+- [ ] Verifier modeのDependencies更新と削除所有権がVerdict/finalization側にある。
 - [ ] Evidenceからtask完了可否を削除前に再確認できる。
 - [ ] Outer Loopの通常判定がGit履歴からEvidenceを復元する設計になっていない。
 - [ ] FEEDBACKがtriage inboxとして機能し、移送後の元項目が削除される。
+- [ ] AGENTS / README / implementation / task template / FEEDBACKの現在状態に矛盾や不要な重複がない。
 - [ ] 特定Agent製品、言語、Frameworkへ不要に固定されていない。
 - [ ] 新しい管理ファイルやディレクトリを必要以上に増やしていない。
 - [ ] decision / open / taskの現在状態管理とGit-as-archiveを維持している。
@@ -1361,7 +1461,7 @@ fail:
 
 # 実装順序
 
-Work 1〜6は、それぞれ**そのWork内で実装・検証・Evidence記録・Done確認まで完結してから削除し、次Workへ進む**。
+Work 1〜6は、それぞれ**そのWork内で実装・検証・Evidence記録・Done確認・Dependencies更新まで完結してから削除し、次Workへ進む**。
 
 基本形は以下とする。
 
@@ -1376,6 +1476,10 @@ Work NのVerificationへ実行Evidenceを記録
 ↓
 Done確認
 ↓
+後続taskのDependenciesからWork N参照を除去
+↓
+依存が残らなければ Dependencies: なし
+↓
 Work Nを完了・削除
 ↓
 次Work
@@ -1383,27 +1487,42 @@ Work Nを完了・削除
 
 順序は以下を基本とする。
 
-1. Work 1で標準検証のSource of Truthを整え、W1 Verification contractを実行してEvidenceを残してから完了する。
-2. Work 2で機械検証可能な制約と検出方法を接続し、W2 Verification contractを実行してEvidenceを残してから完了する。
-3. Work 3でAgent capability contractを整え、W3 Verification contractを実行してEvidenceを残してから完了する。
-4. Work 4でRepository mapのSource of Truthだけを完成させ、W4 Verification contractを実行してEvidenceを残してから完了する。
-5. Work 5でVerification Evidenceと削除所有権をtask contractへ反映し、W5 Verification contractを実行してEvidenceを残してから完了する。
-6. Work 6でFEEDBACK triageを整え、W6 Verification contractを実行してEvidenceを残してから完了する。
-7. Work 7でAGENTS / README routingを一度だけ最終整合し、W7-A〜Dに加えてW7-Eの全体integration reviewを実行する。
-8. Work 7の `Verification` にrouting fixture、全体受入条件、最終レビュー結果のEvidenceを記録する。
-9. Work 7のDoneを確認し、そこで初めてWork 7を完了・削除する。
+1. Work 1で標準検証のSource of Truthを整え、W1 Verification contractを実行してEvidenceを残し、後続Dependenciesを更新してから完了する。
+2. Work 2で機械検証可能な制約と検出方法を接続し、W2 Verification contractを実行してEvidenceを残し、後続Dependenciesを更新してから完了する。
+3. Work 3でAgent capability contractを整え、W3 Verification contractを実行してEvidenceを残し、後続Dependenciesを更新してから完了する。
+4. Work 4でRepository mapのSource of Truthだけを完成させ、W4 Verification contractを実行してEvidenceを残し、後続Dependenciesを更新してから完了する。
+5. Work 5でVerification Evidence・Dependencies cleanup・削除所有権をtask contractへ反映し、W5 Verification contractを実行してEvidenceを残し、後続Dependenciesを更新してから完了する。
+6. Work 6でFEEDBACK triageを整え、W6 Verification contractを実行してEvidenceを残し、Work 7のDependenciesを `なし` へ更新してから完了する。
+7. Work 7でAGENTS / README routingを一度だけ最終整合し、W7-A〜Dに加えてW7-Eのcurrent-state integration reviewを実行する。
+8. Work 7の `Verification` にrouting fixtureとcurrent-state integration reviewのEvidenceを記録する。
+9. Work 7のDoneを確認する。
+10. Work 7がこのファイル内の最後のtaskなので、Work 7セクションだけを削除するのではなく `docs/03_task/harness-engineering.md` **ファイル自体を削除する**。
 
 Work 1〜6削除後に、それらの `Verification` へ後からEvidenceを書き込む工程は置かない。
 
-Work 7削除が、このHarness Engineering指示書全体の完了境界になる。
+削除済みWorkの過去EvidenceをWork 7がGitから再取得して全体受入を再証明する工程も置かない。
+
+```text
+Work 7 Done
+↓
+integration Evidence確認
+↓
+Work 7完了
+↓
+最後のtaskなので harness-engineering.md 自体を削除
+```
+
+これをHarness Engineering指示書全体の完了境界とする。
 
 ---
 
 # 最終レビュー観点
 
-この節も独立taskではなく、**Work 7が所有するintegration review checklist** とする。
+この節も独立taskではなく、**Work 7が所有するcurrent-state integration review checklist** とする。
 
-Work 7のDone前に確認し、結果をWork 7の `Verification` へEvidenceとして残す。
+Work 7のDone前に現在残るSource of Truthだけを確認し、結果をWork 7の `Verification` へEvidenceとして残す。
+
+削除済みWork 1〜6の過去Evidenceは通常入力にしない。
 
 ## Context
 
@@ -1412,11 +1531,9 @@ Work 7のDone前に確認し、結果をWork 7の `Verification` へEvidenceと�
 
 ## Verification contract / Evidence
 
-- 予定している検証仕様と実際のEvidenceを混ぜていないか。
-- `Verification` に未実施fixtureを書いて成功Evidenceのように見せていないか。
-- 固定fixtureがAgentごとの想像に依存しない程度まで具体化されているか。
-- 実行後Evidenceだけが `Verification` に残るか。
-- 各WorkのEvidenceが、そのWork削除前に記録・評価されているか。
+- 予定している検証仕様と実際のEvidenceを混ぜないtask contractになっているか。
+- `Verification` に未実施fixtureを書いて成功Evidenceのように見せない契約か。
+- 実行後Evidenceだけを `Verification` に残す契約か。
 
 ## Completion ownership
 
@@ -1428,12 +1545,20 @@ Work 7のDone前に確認し、結果をWork 7の `Verification` へEvidenceと�
 - `TaskRef` という新fieldを要求していないか。
 - Verdict前に対象taskが `docs/03_task/` に存在するか。
 
+## Dependency state
+
+- `Dependencies` が現在未解消の依存だけを表す契約か。
+- 完了task削除前に後続taskからその参照を除去するか。
+- 依存がなくなれば `Dependencies: なし` になるか。
+- 削除済みtaskの完了をGit履歴から推測しないと次taskを選べない設計になっていないか。
+
 ## Integration ownership
 
-- Work 1〜6で完了したSource of Truthが統合状態で矛盾していないか。
-- 全体受入条件をWork 7が確認しているか。
-- 最終レビュー結果がWork 7のEvidenceとして残っているか。
-- 全体integration review前にWork 7を削除できる契約になっていないか。
+- `01_implementation.md`、task template、FEEDBACK、AGENTS / READMEの現在状態が矛盾していないか。
+- Work 7が削除済みWorkの過去Evidenceを再検証する設計になっていないか。
+- current-state integration reviewの結果がWork 7のEvidenceとして残るか。
+- integration review前にWork 7を完了できる契約になっていないか。
+- Work 7完了時にtask無しの `harness-engineering.md` を残さず、ファイル自体を削除するか。
 
 ## Execution capability
 
@@ -1451,6 +1576,7 @@ Work 7のDone前に確認し、結果をWork 7の `Verification` へEvidenceと�
 
 - taskが現在状態、Gitが過去という責務を維持しているか。
 - FEEDBACKがtriage後に重複を残していないか。
+- Work 7のintegration acceptanceが過去taskの存在を前提にしていないか。
 
 ## Safety
 
@@ -1483,6 +1609,8 @@ Verifier / Verdict
 ↓
 finalization owner
 ↓
+後続taskのDependencies更新
+↓
 task削除
 ↓
 Next task
@@ -1496,8 +1624,10 @@ execution modeはtask metadataに追加せず、Loop等の実行コンテキス�
 
 明示がない既存/manual実行はsingle-agent modeである。
 
+`Dependencies` は現在未解消の依存だけを保持し、完了task削除前に後続taskからその参照を除去する。
+
 後続Loopは新しいDone形式や新しいEvidence形式を発明せず、Repository Harnessの `Done` と `Verification` を利用する。
 
-Git履歴は通常Verdictの入力ではなく、完了後の過去・監査として扱う。
+Git履歴は通常Verdictやdependency resolutionの入力ではなく、完了後の過去・監査として扱う。
 
 このHarnessが十分に強くなってから、Outer Loop、bounded retry、fresh Verifier、worktree、parallelismなどを別作業で設計する。
