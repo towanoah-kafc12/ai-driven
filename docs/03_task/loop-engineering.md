@@ -33,13 +33,13 @@ flowchart TD
     C --> D[Runtime journal更新]
     D --> E[fresh Worker]
     E --> F{Contract不変?}
-    F -->|No| G[replan / stop]
+    F -->|No| G[replan / needs_human]
     F -->|Yes| H[Verification Evidence確認]
     H --> I[Verifier invocation発行]
-    I --> J[Verifier前Workspace fingerprint]
+    I --> J[Verifier前Mutation fingerprint]
     J --> K[fresh Verifier]
-    K --> L[Verifier後Workspace fingerprint]
-    L --> M{Workspace integrity OK?}
+    K --> L[Verifier後Mutation fingerprint]
+    L --> M{Verifier副作用なし?}
     M -->|No| N[repository_state_conflict]
     M -->|Yes| O{Verdict binding OK?}
     O -->|No| P[Verifier failure]
@@ -48,21 +48,23 @@ flowchart TD
     Q -->|replan| G
     Q -->|block_task| R[taskをブロック]
     Q -->|stop_loop| S[安全に停止]
-    Q -->|pass| T[Verified workspace identityをdurable保存]
+    Q -->|pass| T[Verified materialized identityを保存]
     T --> U[pass_pending_finalize]
     U --> V{Evidence durable?}
     V -->|No| W[checkpoint / human handoff]
     W --> V
-    V -->|Yes| X{Verified workspace / checkpoint一致?}
+    V -->|Yes| X{Materialized / checkpoint identity一致?}
     X -->|No| Y[repository_state_conflict]
-    X -->|Yes| Z[task削除]
-    Z --> AA{次taskあり?}
-    AA -->|Yes| B
-    AA -->|No| AB[MVP / Success criteria確認]
-    AB --> AC{達成?}
-    AC -->|Yes| AD[Loop完了]
-    AC -->|No| AE[task追加 / open / needs_human]
-    AE --> B
+    X -->|Yes| Z[Finalization intentをatomic保存]
+    Z --> AA[task削除をidempotent実行]
+    AA --> AB[finalizedをdurable保存]
+    AB --> AC{次taskあり?}
+    AC -->|Yes| B
+    AC -->|No| AD[MVP / Success criteria確認]
+    AD --> AE{達成?}
+    AE -->|Yes| AF[Loop完了]
+    AE -->|No| AG[task追加 / open / needs_human]
+    AG --> B
 ```
 
 このファイル自体に全体用の `Status`、`Priority`、`Dependencies`、`Success criteria` は持たせない。
@@ -111,21 +113,23 @@ Core Loopの責務は以下とする。
 7. Worker終了後、Contractが不正に変更されていないことを確認する。
 8. Workerが残したVerification Evidenceを確認する。
 9. Verifier invocationごとに一意な `verifier_invocation_id` を発行し、durable journalへ保存する。
-10. Verifier開始前のworkspace fingerprintを取得する。
+10. Verifier開始前のmutation fingerprintを取得する。
 11. fresh contextのVerifierを起動する。
-12. Verifier終了後のworkspace fingerprintを取得し、Verifierまたは検証subprocessによる未許可変更がないことを確認する。
+12. Verifier終了後のmutation fingerprintを取得し、Verifierまたは検証subprocessによる未許可変更がないことを確認する。
 13. Verifier outputのschema validationを行う。
 14. Verifier outputを現在のTaskRef、run ID、Worker attempt、Verifier invocation、Contract hashへbindできることを確認する。
 15. Verdictに応じてretry / replan / block / stop / passへ分岐する。
-16. pass時には、Verifierが実際に確認したworkspace identityをdurable journalへ保存する。
+16. pass時には、Verifierが実際に確認したmaterialized project identityとGit projection identityをdurable journalへ保存する。
 17. passでも直ちにtaskを削除せず `pass_pending_finalize` へ進む。
 18. Verification EvidenceがGit上の過去として復元できるdurable snapshotに入ったことを確認する。
-19. finalization直前にcurrent workspaceがVerifier pass時のworkspaceと一致することを確認する。
-20. checkpointを使う場合は、checkpoint treeがVerifier pass時のGitへ残すべきproject stateと一致することを確認する。
-21. Evidence durabilityとworkspace identityの両方を満たした場合だけtaskを削除する。
-22. 次taskへ進む。
-23. 実行可能taskがなくなったらMVPとSuccess criteriaを最終評価する。
-24. 達成済みならcomplete、未達なら既存scope内のtask追加、open、needs_humanへ進む。
+19. finalization直前にcurrent materialized project identityがVerifier pass時と一致することを確認する。
+20. checkpointを使う場合は、checkpoint treeがVerifier pass時のGit projectionと一致することを確認する。
+21. Evidence durabilityとidentityの両方を満たしたら、task削除前にfinalization intentをdurable journalへatomic保存する。
+22. finalization intentに基づいてtask削除をidempotentに実行する。
+23. 削除後のproject identityがexpected post-finalize identityと一致することを確認し、`finalized` をdurable保存する。
+24. 次taskへ進む。
+25. 実行可能taskがなくなったらMVPとSuccess criteriaを最終評価する。
+26. 達成済みならcomplete、未達なら既存scope内のtask追加、open、needs_humanへ進む。
 
 ---
 
@@ -176,6 +180,8 @@ Project stateとして以下を利用する。
 - `Verification`
 - `Progress`
 
+Runtime journalはProject stateを複製しない。
+
 ## 2. PolicyとCoordinationを分ける
 
 以下はRepository Harness側のPolicyである。
@@ -197,9 +203,10 @@ Runnerは以下のCoordinationに寄せる。
 - contract snapshotを保持する
 - Verifier invocationを識別する
 - VerifierのVerdictをbindして受け取る
-- workspace integrityを確認する
-- verified workspace identityを保持する
+- Verifier mutationを検知する
+- verified materialized identityを保持する
 - Evidence durabilityを確認する
+- finalization intentをdurableに管理する
 - task削除順を守る
 - restart recoveryを行う
 - Loopを停止または継続する
@@ -267,21 +274,67 @@ Workerが通常更新してよいtask情報は原則として以下とする。
 
 変更が必要なら `replan_required` として扱い、現在attemptを終了する。
 
-Contract変更は「契約を満たす実装」と同じphaseで行わない。
+### Contract semantic changeは自動Replannerに許可しない
 
-replan phaseで必要性を確認し、Contract更新を正式に受け入れた後、新しいcontract snapshot/hashを作成してfresh Workerを起動する。
+`replan` は実装方法を見直すためのphaseであり、Agentが受入条件を変更するための抜け道ではない。
 
-仕様判断やscope変更を伴う場合はhuman/openへ送る。
+自動Replannerが変更してよいものは原則として以下に限定する。
 
-`Done` を弱めることでpassしやすくする変更を絶対に許可しない。
+- `Work` の分解、順序、実装アプローチ
+- `Progress` の現在状態
+- task固有のNote
+- Contractを変更しない範囲の検証手順の具体化
+
+自動Replannerは以下をsemanticに変更してはいけない。
+
+- `Done`
+- `Success criteria`
+- `Dependencies`
+- TaskRef / heading
+
+例えば以下は禁止する。
+
+```text
+Done: E2Eが成功する
+↓
+Done: unit testが成功する
+```
+
+```text
+Success criteria: SC-01
+↓
+Success criteria: 該当なし
+```
+
+Contract semantic changeが必要と判断した場合は、原則 `needs_human` または `open` へ送る。
+
+自動的に新しいcontract hashを発行してWorkerを再開してはいけない。
+
+### 自動で許可できるContract表現変更
+
+semantic changeではない機械的な正規化だけは、明示policyがある場合に限り許可してよい。
+
+例:
+
+- 改行コードの正規化
+- 同一SC ID表記のcanonical化
+- 空白や順序がsemanticに影響しないことを機械的に保証できる正規化
+
+自然言語の意味が変わる可能性がある変更を「正規化」とみなしてはいけない。
+
+Contract表現変更を自動許可する場合も、変更前後が同一semantic contractであることを機械的に判定できる必要がある。
+
+### Dependenciesの解消と変更を混同しない
+
+`Dependencies` に書かれた条件が満たされたか評価することと、`Dependencies` 本文を書き換えることは別である。
+
+依存条件が解消した場合も、通常はContract本文を変更せずSelectorが「解消済み」と評価する。
 
 ### Harness policy変更
 
-通常の実装taskでWorkerが `AGENTS.md`、`00_idea.md`、`01_implementation.md` など完了判定に影響するHarness policyを変更した場合も、原則replan対象とする。
+通常の実装taskでWorkerが `AGENTS.md`、`00_idea.md`、`01_implementation.md` など完了判定に影響するHarness policyを変更した場合も、原則replanまたはneeds_human対象とする。
 
-ただし現在task自体がHarnessやpolicy変更を目的としている場合は例外になり得る。
-
-その場合でも、何を変更可能なContractとして扱うかをWorker起動前に明示し、Workerが自分自身の受入条件まで自由に変更できる状態にはしない。
+現在task自体がHarnessやpolicy変更を目的としている場合は例外になり得るが、その場合でも現在task自身の `Done / SC / Dependencies / TaskRef` をAgentが自由に変更してはならない。
 
 ## 6. VerifierはWorkerから独立させる
 
@@ -302,7 +355,7 @@ Verifierを起動するたびに一意な `verifier_invocation_id` を発行す�
 例:
 
 ```text
-run_id: run-20260820-001
+run_id: run-20260821-001
 worker_attempt: 2
 verifier_attempt: 1
 verifier_invocation_id: verifier-7f2...
@@ -362,32 +415,81 @@ passとして扱わず、finalizationへ進まない。
 - Contract変更前のVerdict
 - 前runのVerdict
 
-## 9. Workspace integrityはgitignoreではなく明示allowlistで境界を作る
+## 9. Runner runtime namespaceをProject stateから分離する
+
+Runtime journal、lock、structured log、subprocess metadataなどはProject stateではない。
+
+これらをproject workspace fingerprintの対象に含めると、Runner自身のbookkeepingによってworkspace identityが変わる。
+
+そのためRunnerは、自身が所有するruntime namespaceをproject fingerprintの定義外に置く。
+
+### runtime namespaceの原則
+
+優先順位は以下とする。
+
+1. worktree外のOS/user runtime state directory
+2. Git metadata側のworktree-safeな専用領域
+3. やむを得ずworktree内に置く場合は、Runnerが厳密に所有する専用namespace
+
+Git metadataを利用する場合は `.git` がdirectoryとは限らないため、固定path文字列ではなくGitが返すpathを使う。
+
+runtime namespaceはGit trackedにしない。
+
+### project ephemeral allowlistとは別概念にする
+
+Runner runtime namespaceを、project側のephemeral artifact allowlistへ混ぜない。
+
+- project ephemeral allowlist: build outputなど、プロジェクトが生成する安全な一時artifact
+- runner runtime namespace: journal / lock / logなど、Loop Runner自身のbookkeeping
+
+両者の責務を分離する。
+
+Runner runtime除外を理由に、任意のproject fileをfingerprint対象外へ逃がしてはいけない。
+
+## 10. Workspace integrityではMutation fingerprintを使う
 
 Verifierは観測と判定を行う役割であり、完成物を作る主体ではない。
 
 Verifier自身のeditだけでなく、Verifierが起動したsubprocessの副作用も同じ扱いにする。
 
-Verifier開始前にworkspace fingerprintを取得する。
+Verifier開始前後の副作用検出専用に `verifier_mutation_fingerprint` を使う。
 
-Verifier終了後に再取得し、許可されていないRepository変更が増えていないことを確認する。
+### verifier_mutation_fingerprint
+
+Verifier前後でGit/working-tree状態が変化したことを高感度に検出するためのidentityである。
+
+最低限、以下を考慮する。
+
+- HEAD identity
+- index / staged state
+- tracked working-tree content/state
+- Gitへ残すべきuntracked project file
+- Safety上監視するignored state
+- project ephemeral allowlistを除いたproject state
+
+Runner runtime namespaceは対象外とする。
+
+Verifier前後では通常checkpointを作らないため、HEAD/index状態を含めてよい。
+
+```text
+mutation_fingerprint_before
+==
+mutation_fingerprint_after
+```
+
+を基本invariantとする。
+
+### gitignoreをSafety境界にしない
 
 `.gitignore` はGit管理対象を決める仕組みであり、LoopのSafety boundaryではない。
 
-したがって、以下のような実装は禁止する。
+以下の実装は禁止する。
 
 ```text
 gitignored
 → fingerprint対象外
 → 変更されても無視
 ```
-
-workspace fingerprintでは、少なくとも次を考慮する。
-
-- tracked fileのcontent/state
-- staged state
-- gitignore対象外のuntracked file
-- gitignore対象でもSafety上保護すべきfile/state
 
 特に以下はgitignoreされていることだけを理由に除外しない。
 
@@ -398,21 +500,17 @@ workspace fingerprintでは、少なくとも次を考慮する。
 - secretを含み得る生成設定
 - 実行挙動へ影響するignored config
 
-fingerprintから除外できるのは、HarnessまたはLoop configで明示的にephemeralと許可されたartifactだけとする。
+fingerprintから除外できるproject fileは、HarnessまたはLoop configで明示的にephemeralと許可されたartifactだけとする。
 
 例:
 
 ```text
-.ephemeral allowlist:
+project ephemeral allowlist:
 - dist/
 - target/
 - .cache/
 - project policyで明示されたbuild output
 ```
-
-実際の形式は実装に合わせてよい。
-
-重要なのは「gitignoreだから除外」ではなく「安全なephemeral artifactとして明示許可されたから除外」である。
 
 allowlistは可能な限り狭くし、secret/config pathを安易に含めない。
 
@@ -422,62 +520,83 @@ Verification commandがtracked source、snapshot、generated source、protected 
 
 Workspace integrity違反は `repository_state_conflict` として扱い、pass禁止とする。
 
-## 10. Verifier passをVerified workspace identityへbindする
+## 11. FinalizationにはMaterialized fingerprintを使う
 
-Verifier passは「そのtaskに対する評価」だけでなく、「Verifierが実際に確認したRepository状態」に対する評価である。
+Verifier pass後のfinalization identityには、Gitの「dirty / staged / HEAD」といった配置状態ではなく、実際に存在するproject内容のidentityを使う。
 
-そのため、binding/integrity gateを通過してpassを受理する瞬間に、verified workspace identityをdurable journalへ保存する。
+これを `verified_materialized_fingerprint` とする。
 
-最低限以下を持つ。
+### verified_materialized_fingerprint
 
-```json
-{
-  "verified_workspace_fingerprint": "sha256:...",
-  "verified_git_projection_fingerprint": "sha256:..."
-}
-```
+Verifierがpassした時点の保護対象project内容を表す。
 
-### verified_workspace_fingerprint
+最低限、各pathについて以下をcanonicalに表現してhashする。
 
-Verifierがpassした時点の保護対象workspace全体のidentityである。
+- path
+- file type
+- executable等の意味を持つmode
+- content digest
 
-以下を含める。
+さらに以下を含める。
 
-- tracked/staged state
 - Gitへ残すべきuntracked project file
 - Safety上監視するignored state
-- 明示ephemeral allowlistを除いた保護対象
+- 明示project ephemeral allowlistを除いたproject state
+
+以下は含めない。
+
+- HEAD commit IDそのもの
+- staged / unstagedという配置状態だけの差
+- index bookkeeping
+- Runner runtime namespace
+
+つまり同じfile contentが、
+
+```text
+working tree上の変更
+↓
+checkpoint commit
+↓
+working tree clean
+```
+
+と変化しても、projectのmaterialized contentが同じなら同じfingerprintになるようにする。
+
+これによりcheckpoint commitそのものがfinalization identityを壊さない。
 
 ### verified_git_projection_fingerprint
 
-Verifierがpassしたworkspaceのうち、Evidence durability checkpointへ入るべきGit project stateのidentityである。
+Verifierがpassしたproject stateのうち、Evidence durability checkpointへ入るべきGit project stateのidentityである。
 
 checkpoint treeとの一致確認に使う。
 
-ignored secret/configなど、GitへcommitすべきでないSafety監視対象を無理にGit projectionへ含めない。
+Gitへcommitすべきでないprotected ignored stateは無理にprojectionへ含めない。
 
-この2つを分けることで、以下を同時に満たす。
+### pass時のdurable identity
 
-- Verifier pass後に `.env` 等が書き換わったことを検出できる。
-- secret/configをEvidence checkpointへcommitする必要はない。
-- checkpoint treeがVerifierの見ていないsource stateを含んでいないことを確認できる。
+valid passを受理する時点で以下をdurable journalへ保存する。
 
-pass受理とfingerprint保存の間にcrash windowを作らないよう、journal更新順を設計する。
+```json
+{
+  "verified_materialized_fingerprint": "sha256:...",
+  "verified_git_projection_fingerprint": "sha256:..."
+}
+```
 
 可能なら以下を1つのdurable transitionとして扱う。
 
 ```text
 Verdict binding OK
-Workspace integrity OK
+Mutation integrity OK
 ↓
-verified workspace identity保存
+verified identities保存
 ↓
 phase = pass_pending_finalize
 ```
 
 restart時に `pass_pending_finalize` なのにverified identityがない状態はfail-openせず、再Verificationまたは安全停止へ送る。
 
-## 11. Autonomyはboundedにする
+## 12. Autonomyはboundedにする
 
 Loopは無条件の `while true` にしない。
 
@@ -490,13 +609,13 @@ Loopは無条件の `while true` にしない。
 - 1回のLoop起動で処理する最大task数
 - Cycle evaluatorによるtask生成wave数
 
-## 12. Retry budgetはrestartをまたいで保持する
+## 13. Retry budgetはrestartをまたいで保持する
 
 attempt、replan count、Verifier retry countをprocess memoryだけに置いてはいけない。
 
 Runner crashやterminal再起動でbudgetが0へ戻る実装は禁止する。
 
-Project stateとは別のdurable runtime journalへ、少なくとも以下を保存する。
+Project stateとは別のdurable runtime journalへ、最低限以下を保存する。
 
 ```json
 {
@@ -509,41 +628,28 @@ Project stateとは別のdurable runtime journalへ、少なくとも以下を�
   "verifier_retry_count": 1,
   "verifier_invocation_id": "verifier-7f2...",
   "contract_hash": "sha256:...",
-  "verified_workspace_fingerprint": null,
+  "verified_materialized_fingerprint": null,
   "verified_git_projection_fingerprint": null,
+  "finalization": null,
   "last_event": "verifier_started"
 }
 ```
-
-pass後は同じjournalにverified identityを保存する。
 
 journalはProject stateを複製しない。
 
 以下はRepository側がSource of Truthであり、journalへコピーして別管理しない。
 
-- Work内容
+- Work本文
 - Done本文
 - Verification本文
 - Progress本文
-- 実装方針
+- 実装方針本文
 
-journalは「Loopがどこまで運転したか」、budget、実行identityだけを保持する。
+journalは「Loopがどこまで運転したか」、budget、identity、finalization transactionだけを保持する。
 
 更新は可能な限りatomicに行う。
 
 restart時はjournalとRepositoryの両方を照合し、retry budgetを無条件にリセットしない。
-
-## 13. Project stateとRuntime stateを混ぜない
-
-run ID、process ID、attempt、timeout timer、phaseなどをtask Markdownへ大量に保存しない。
-
-Runtime journalはtracked Markdownにしない。
-
-per-worktreeに安全に分離できるuntracked runtime directoryを使う。
-
-Git repository内部のruntime領域を使う場合はworktree対応を考慮し、`.git` がdirectoryとは限らない前提で実装する。
-
-具体的なpathは実装時に決めてよいが、tracked fileへruntime journalを置かない。
 
 ## 14. Evidenceは削除前に評価し、削除前にdurableにする
 
@@ -574,24 +680,24 @@ Verifier invocation発行
 ↓
 Verifier
 ↓
-Verdict binding / Workspace integrity
+Verdict binding / Mutation integrity
 ↓
 pass
 ↓
-Verified workspace identityをdurable保存
+Verified materialized / Git projection identityをdurable保存
 ↓
 pass_pending_finalize
 ↓
 Evidence durability gate
 ↓
-Verified workspace / checkpoint identity再確認
+Materialized / checkpoint identity再確認
 ↓
-finalize
+Finalization intentをdurable保存
 ↓
-task削除
+Idempotent task削除
+↓
+finalizedをdurable保存
 ```
-
-Evidence durability gateでは、task削除前のEvidenceを含むRepository snapshotがGit上で後から参照可能であることを確認する。
 
 ### checkpointを自動作成できる場合
 
@@ -611,6 +717,8 @@ checkpointのGit project state
 verified_git_projection_fingerprint
 ```
 
+checkpoint commitによってHEAD/index/dirty stateが変わっても、materialized contentが同じなら問題にしない。
+
 ### checkpointを自動作成しない場合
 
 defaultでauto checkpointを許可しない構成でもよい。
@@ -619,33 +727,99 @@ defaultでauto checkpointを許可しない構成でもよい。
 
 人間または既存Git workflowがEvidenceを含む状態をcommitした後、Runner再開時にそのsnapshotがGit履歴から参照可能であることを確認してfinalizeする。
 
+人間のcommitによってHEAD/index状態が変わっただけでは再Verificationを要求しない。
+
+ただしmaterialized project contentが変わっていた場合は再Verificationまたはconflictとする。
+
 ### finalization直前のidentity gate
 
 checkpoint-enabled / disabledのどちらでも、finalization直前に以下を確認する。
 
 ```text
-current protected workspace fingerprint
+current materialized project fingerprint
 ==
-verified_workspace_fingerprint
+verified_materialized_fingerprint
 ```
 
 さらにcheckpointを使う場合は、checkpoint側もverified Git projectionと一致することを確認する。
 
-Verifier pass後にsource code、task Evidence、protected ignored config等が変更されていた場合、自動finalizeしない。
-
-変更が正当なものでも、その状態はVerifierが確認していないため、原則として再Verificationへ戻す。
-
-重要なのは、Evidence durabilityを保証できないままtaskを削除しないことと、Verifierが見ていないworkspaceをcheckpoint/finalizeしないことである。
+Verifier pass後にsource code、task Evidence、protected ignored config等のmaterialized contentが変更されていた場合、自動finalizeしない。
 
 Git履歴は通常Verdictの入力にはしない。
 
 Gitはpass後のEvidence durabilityと完了後の監査に使う。
 
-## 15. 直列で正しく動いてから並列化する
+## 15. Finalizationをdurable transactionとして扱う
+
+`task sectionを削除する` はcrash可能な状態遷移である。
+
+削除操作の前に、これから何を削除し、削除後にどの状態になるべきかをdurable journalへ保存する。
+
+### Finalization intent
+
+最低限、以下をatomicに保存する。
+
+```json
+{
+  "phase": "finalizing",
+  "finalization": {
+    "task_ref": "docs/03_task/auth.md#トークン更新を実装する",
+    "contract_hash": "sha256:...",
+    "evidence_checkpoint_identity": "...",
+    "pre_finalize_materialized_fingerprint": "sha256:...",
+    "expected_post_finalize_materialized_fingerprint": "sha256:...",
+    "target_file": "docs/03_task/auth.md",
+    "target_section_identity": "sha256:..."
+  }
+}
+```
+
+`expected_post_finalize_materialized_fingerprint` は、対象task sectionだけを削除した場合に期待されるproject contentを、実際に削除する前に計算する。
+
+### 削除をidempotentにする
+
+restart時の判定は最低限以下とする。
+
+```text
+TaskRefが存在する
+AND current == pre_finalize
+→ 同じfinalization intentを再適用できる
+
+TaskRefが存在しない
+AND current == expected_post_finalize
+→ 削除自体は完了済みと判断しfinalizedへ進める
+
+それ以外
+→ repository_state_conflict / needs_human
+```
+
+これにより、
+
+```text
+finalization intent保存
+↓
+task section削除
+↓
+CRASH
+```
+
+でも、再起動後に「Runnerが意図して削除した直後」かを判定できる。
+
+### 外部削除と区別する
+
+finalization intentが存在しない状態でTaskRefが消えていた場合、自動的に「前回Runnerが削除した」と推測してはいけない。
+
+finalization intentは、task消失を正当な削除として扱うための必要条件である。
+
+### finalize後
+
+expected post-finalize identityとの一致を確認した後に、journalを `finalized` または次task selectionへatomicに進める。
+
+## 16. 直列で正しく動いてから並列化する
 
 worktree並列化はCore Loop成立後に検討する。
 
-## 16. Loop自身の失敗もHarness feedbackへ戻す
+## 17. Loop自身の失敗もHarness feedbackへ戻す
 
 繰り返し起きるreadiness failure、Evidence不足、Tool不足、task形式の曖昧さなどは既存FEEDBACK triageへ接続する。
 
@@ -672,8 +846,9 @@ Outer Loopを安全に使うには、起動前にRepositoryが自動実行可能
 - [ ] Done / Verification / 標準検証 / Safety boundaryを確認する。
 - [ ] Contract snapshotを作成できるtask形式であることを確認する。
 - [ ] durable runtime journalを書き込めることを確認する。
+- [ ] Runner runtime namespaceをProject stateから分離できることを確認する。
 - [ ] Evidence durability policyを判断できることを確認する。
-- [ ] workspace fingerprintのprotected対象とephemeral allowlistを解決できることを確認する。
+- [ ] project fingerprintのprotected対象とephemeral allowlistを解決できることを確認する。
 - [ ] 必須条件不足時はWorkerを起動しない。
 - [ ] `--dry-run` 相当でreadinessと次task候補だけを確認できるようにする。
 - [ ] Windows、macOS、Linuxを意識し、bash専用実装を標準にしない。
@@ -706,6 +881,7 @@ Task:
 Runtime:
 - durable journalを安全に保存できる
 - restart時にjournalを再取得できる
+- runtime namespaceがProject stateと分離されている
 - Evidence durability modeを判断できる
 - workspace fingerprint policyを解決できる
 
@@ -718,6 +894,7 @@ Agent:
 
 - Harness未整備のRepositoryではAgentを起動しない。
 - Runtime durabilityが不足している状態でbounded Loopを開始しない。
+- Runner自身のjournal/log更新がProject identityを変えない設計になっている。
 - workspace protection policyが曖昧な場合にfail-openしない。
 - dry-runで実行前判断を確認できる。
 - 特定Agent製品へcoreが密結合していない。
@@ -730,6 +907,7 @@ fixture:
 - DoneがないRepository。
 - Worker commandがない環境。
 - runtime journalを書けない環境。
+- runtime namespaceがproject fileと衝突する設定。
 - Evidence durability policyを解決できない状態。
 - workspace ephemeral allowlistが不正な状態。
 - active Loop lockが存在する状態。
@@ -737,7 +915,7 @@ fixture:
 expected:
 
 - 1件目だけWorker起動可能。
-- 2〜7件目はAgent起動回数0。
+- 2〜8件目はAgent起動回数0。
 - 不足理由を人間が読める。
 
 pass:
@@ -822,8 +1000,6 @@ SC-02へ寄与するtask
 
 複数taskがいずれもSCへ直接traceされ、寄与の大小を客観的に比較できない場合は、既存ruleの最終段である記載順へfallbackする。
 
-将来Harness側にSC priority等の明示的な機械可読情報が追加された場合のみ、その情報を利用してよい。
-
 ### TaskRef
 
 ```text
@@ -901,7 +1077,9 @@ Workerは契約を満たす主体であって、自分で契約を弱める主�
 - [ ] Worker終了後、taskを再取得してContract snapshotと比較する。
 - [ ] Contract変更を検出したらVerifierを起動しない。
 - [ ] Done / SC / Dependencies / heading変更は `replan_required` とする。
-- [ ] Harness policy変更も、現在taskがpolicy変更taskでない限りreplan対象とする。
+- [ ] 自動Replannerへ進む場合もContract semantic changeを許可しない。
+- [ ] Contract semantic changeが必要なら `needs_human / open` へ送る。
+- [ ] Harness policy変更も、現在taskがpolicy変更taskでない限りreplanまたはneeds_human対象とする。
 - [ ] Workerはtask削除を行わない。
 - [ ] timeoutを扱う。
 - [ ] subprocess exit codeと終了理由を取得する。
@@ -920,11 +1098,20 @@ Workerは契約を満たす主体であって、自分で契約を弱める主�
 - 不可逆操作やSafety boundaryでは停止する
 ```
 
+### Replanner promptの最低契約
+
+```text
+- 実装アプローチ、Work、Progressを見直してよい
+- Done / Success criteria / Dependencies / TaskRefのsemantic changeを行わない
+- Contract変更が必要ならneeds_humanまたはopenを要求する
+- 自分でContractを弱めてWorkerを再開しない
+```
+
 ### Done
 
 - Worker開始前のContractを固定できる。
 - Worker終了後にgoalpost移動を検出できる。
-- Contract変更後の基準をそのままVerifierへ渡さない。
+- Contract semantic changeを自動Replannerが自己承認できない。
 - fresh Workerを繰り返し起動できる。
 
 ### Verification
@@ -936,28 +1123,30 @@ fixture:
 - WorkerがSuccess criteriaを削除するcase。
 - WorkerがDependenciesを `なし` に変えるcase。
 - Workerがtask headingを変更するcase。
-- Workerがreplan必要と明示して停止するcase。
+- ReplannerがWorkだけを分割するcase。
+- ReplannerがDoneを `E2E成功` から `unit test成功` へ弱めようとするcase。
 
 expected:
 
-- 正常caseだけVerifierへ進める。
+- 正常caseはVerifierへ進める。
 - Done/SC/Dependencies/heading変更はContract mismatchになる。
-- mismatch後に変更後のDoneでVerifierを起動しない。
+- Workだけのreplanは許可できる。
+- Contract semantic changeはneeds_human/openで停止し、新しいhashを自動発行しない。
 
 pass:
 
-- Workerが自分の判定基準を書き換えてpassへ近づけない。
+- WorkerまたはReplannerが自分の判定基準を書き換えてpassへ近づけない。
 
 fail:
 
-- VerifierがWorker変更後のDoneをそのまま信頼する。
+- ReplannerならDoneを自動変更してよい扱いにする。
 
 ### Progress
 
 
 ---
 
-# Work 4: 独立Verifier、Workspace integrity、Verdict bindingを実装する
+# Work 4: 独立Verifier、Mutation integrity、Verdict binding、Verified identityを実装する
 
 Status: 未着手
 
@@ -971,7 +1160,7 @@ fresh Verifierだけでは十分ではない。
 
 Verifierがどのtask/run/Worker attempt/Verifier invocation/contractを判定したかをRunnerが検証し、Verifier自身または検証subprocessがRepositoryを書き換えていないことも確認する。
 
-さらにpass時には「Verifierが実際に見たworkspace」をdurable identityとして残し、finalizationまで同じ状態であることを保証する。
+さらにpass時には「Verifierが実際に見たmaterialized project content」をdurable identityとして残し、checkpoint commitなどGit bookkeepingが変わっても同じ内容をfinalizeできるようにする。
 
 ### Work
 
@@ -981,24 +1170,23 @@ Verifierがどのtask/run/Worker attempt/Verifier invocation/contractを判定�
 - [ ] invocation IDをVerifier起動前にdurable journalへ保存する。
 - [ ] VerifierへTaskRef、Contract snapshot/hash、run ID、Worker attempt、verifier invocation IDを渡す。
 - [ ] VerifierへRepository、Done、Verification、必要な標準検証を確認させる。
-- [ ] Verifier開始前にworkspace fingerprintを取る。
-- [ ] Verifier終了後にfingerprintを再取得する。
+- [ ] Verifier開始前後で `verifier_mutation_fingerprint` を取得する。
+- [ ] Runner runtime namespaceをmutation fingerprintから除外する。
 - [ ] `.gitignore` をSafety除外条件として使わない。
-- [ ] 明示的なephemeral artifact allowlistだけをfingerprint除外対象にできるようにする。
+- [ ] 明示的なproject ephemeral artifact allowlistだけをproject fingerprint除外対象にする。
 - [ ] tracked/staged/untracked/protected ignored stateの予期しない差分を検出する。
 - [ ] `.env`、credential、local config、local DBなどをgitignoreだけで除外しない。
 - [ ] Verification commandによるsource/snapshot/codegen/protected config変更もVerifier変更として扱う。
 - [ ] 許可されていない差分増加時は `repository_state_conflict` とする。
 - [ ] Verifier outputをJSON等の機械可読schemaへ固定する。
-- [ ] schema validationを行う。
 - [ ] schema validation後にTaskRef / run ID / Worker attempt / verifier invocation ID / contract hashを動的照合する。
 - [ ] binding不一致をVerifier failureとして扱う。
 - [ ] stale Verifier outputを再利用しない。
 - [ ] Verifier process failureとtask不合格を区別する。
 - [ ] pass以外でfinalizationへ進まない。
-- [ ] valid passを受理する時点で `verified_workspace_fingerprint` を計算する。
+- [ ] valid passを受理する時点で `verified_materialized_fingerprint` を計算する。
 - [ ] 同時に `verified_git_projection_fingerprint` を計算する。
-- [ ] verified identityをdurable journalへ保存してから `pass_pending_finalize` へ進む。
+- [ ] verified identitiesをdurable journalへ保存してから `pass_pending_finalize` へ進む。
 
 ### Verdict schema
 
@@ -1008,7 +1196,7 @@ Verifierがどのtask/run/Worker attempt/Verifier invocation/contractを判定�
 {
   "schema_version": 1,
   "task": "docs/03_task/auth.md#トークン更新を実装する",
-  "run_id": "run-20260820-001",
+  "run_id": "run-20260821-001",
   "attempt": 2,
   "verifier_invocation_id": "verifier-7f2...",
   "contract_hash": "sha256:...",
@@ -1043,7 +1231,8 @@ reason codeは最低限以下を検討する。
 - `repository_state_conflict`
 - `contract_mismatch`
 - `verdict_binding_mismatch`
-- `verified_workspace_mismatch`
+- `verified_materialized_mismatch`
+- `finalization_conflict`
 
 ### Binding invariant
 
@@ -1057,32 +1246,30 @@ verdict.contract_hash == current contract_hash
 
 不一致ではfinalize禁止。
 
-Verifier #1がtimeoutしVerifier #2を起動した後、#1の遅延passが返ってもinvocation IDが古いため拒否する。
-
-### Workspace integrity invariant
+### Mutation integrity invariant
 
 ```text
-protected_fingerprint_before_verifier
+mutation_fingerprint_before_verifier
 ==
-protected_fingerprint_after_verifier
+mutation_fingerprint_after_verifier
 ```
 
-ただし明示的ephemeral allowlistに含まれるartifactだけは除外可能。
+ただしRunner runtime namespaceと明示project ephemeral allowlistは定義上対象外。
 
 `.gitignore` だけでは除外しない。
 
 tracked source、protected ignored state等が変化した場合はpass禁止。
 
-### Verified workspace invariant
+### Verified identity invariant
 
 valid pass受理時に以下をdurable保存する。
 
 ```text
-verified_workspace_fingerprint
+verified_materialized_fingerprint
 verified_git_projection_fingerprint
 ```
 
-finalizationでは必ず再利用する。
+finalizationではこちらを使い、mutation fingerprintを再利用しない。
 
 ### Done
 
@@ -1091,7 +1278,8 @@ finalizationでは必ず再利用する。
 - retry前Verifierのstale outputをpassに使えない。
 - Verifierや検証commandがRepositoryを書き換えた状態でpassできない。
 - ignored secret/config変更をgitignoreだけで見逃さない。
-- passしたworkspace identityをfinalizationまで保持できる。
+- checkpoint commitによるGit bookkeeping変化とproject content変化を区別できる。
+- passしたmaterialized identityをfinalizationまで保持できる。
 
 ### Verification
 
@@ -1108,19 +1296,21 @@ fixture:
 - snapshot testがtracked snapshotを更新するcase。
 - 明示allowlist済みbuild artifactだけを変更するcase。
 - gitignoredな `.env` をVerifier subprocessが変更するcase。
+- Verifier中にRunner journal/logだけが更新されるcase。
 
 expected:
 
-- 正常caseと明示allowlist済みephemeral artifactだけのcaseがgateを通れる。
+- 正常case、明示allowlist済みartifactだけのcase、Runner runtimeだけのcaseがgateを通れる。
 - TaskRef/run/attempt/invocation/hash mismatchはVerifier failure。
 - tracked変更と `.env` 変更は `repository_state_conflict`。
-- `.env` はgitignoredでも自動除外されない。
+- Runner runtime更新はProject mutationとして扱わない。
 
 pass:
 
 - current invocation以外のpassで現在taskをfinalizeできない。
 - Verifier副作用を完成物へ混入させない。
 - gitignoreをSafety boundaryとして誤用しない。
+- Runner自身のbookkeepingでfalse conflictを起こさない。
 
 fail:
 
@@ -1151,10 +1341,12 @@ crash後にattemptが1へ戻るなら実質unboundedになる。
 ### Work
 
 - [ ] per-worktreeのdurable runtime journalを実装する。
-- [ ] journalをGit tracked fileへ置かない。
+- [ ] journal / lock / logをRunner runtime namespaceへ置く。
+- [ ] runtime namespaceをGit tracked fileへ置かない。
 - [ ] journal更新を可能な範囲でatomicにする。
 - [ ] TaskRef、phase、run ID、Worker attempt、replan count、Verifier retry count、verifier invocation ID、contract hashを保存する。
-- [ ] pass後はverified workspace / Git projection fingerprintも保存する。
+- [ ] pass後はverified materialized / Git projection fingerprintも保存する。
+- [ ] finalization時はfinalization intentも保存する。
 - [ ] Worker attempt上限を持つ。
 - [ ] replan上限を持つ。
 - [ ] Verifier process retry上限を持つ。
@@ -1163,8 +1355,9 @@ crash後にattemptが1へ戻るなら実質unboundedになる。
 - [ ] budgetを無条件リセットしない。
 - [ ] 同じreason codeが連続する場合、単純retryを続けない。
 - [ ] retry時はVerifier feedback要点だけをfresh Workerへ渡す。
-- [ ] replan時はContract更新が必要か確認する。
-- [ ] Contract更新を受け入れた場合、新しいhashを作る。
+- [ ] replan時はWork / approach中心に見直す。
+- [ ] replanがContract semantic changeを必要とする場合はneeds_human/openへ送る。
+- [ ] 自動Replannerから新Contract hashを発行しない。
 - [ ] task-local blockerとglobal blockerを区別する。
 - [ ] 外部副作用操作を自動retryしない。
 - [ ] Agent API等の明確なtransient failureだけbounded retryしてよい。
@@ -1181,20 +1374,20 @@ verifier_running
 verdict_received
 verified_identity_persisting
 pass_pending_finalize
+finalization_intent_persisting
 finalizing
+finalized
 blocked
 stopped
 completed
 ```
-
-命名は実装に合わせてよい。
 
 ### journal最低例
 
 ```json
 {
   "schema_version": 1,
-  "run_id": "run-20260820-001",
+  "run_id": "run-20260821-001",
   "task_ref": "docs/03_task/auth.md#トークン更新を実装する",
   "phase": "pass_pending_finalize",
   "worker_attempt": 2,
@@ -1202,8 +1395,9 @@ completed
   "verifier_retry_count": 1,
   "verifier_invocation_id": "verifier-7f2...",
   "contract_hash": "sha256:...",
-  "verified_workspace_fingerprint": "sha256:...",
+  "verified_materialized_fingerprint": "sha256:...",
   "verified_git_projection_fingerprint": "sha256:...",
+  "finalization": null,
   "last_event": "verified_identity_persisted"
 }
 ```
@@ -1213,9 +1407,10 @@ completed
 - retry budgetがrestartをまたいで維持される。
 - Verifier invocation identityがrestartをまたいで維持される。
 - 同じfailureを無限に繰り返さない。
+- ReplannerがContract semantic changeを自動承認しない。
 - journalがProject stateのSource of Truthを奪わない。
+- journal/log更新がProject fingerprintへ混ざらない。
 - restart後にphaseを安全に再開できる。
-- pass_pending_finalizeではVerifierが見たworkspace identityを復元できる。
 
 ### Verification
 
@@ -1230,16 +1425,14 @@ fixture:
 - verified identity保存後にcrash。
 - journal write途中の異常終了。
 - journalとRepositoryのTaskRefが一致しない状態。
+- pass後にjournalだけが更新される状態。
 
 expected:
 
-- attempt 1/3は残budgetから続く。
-- attempt 3/3は1/3へ戻らず上限到達扱い。
-- replan budgetも復元される。
+- attempt / replan / Verifier retry budgetを復元する。
 - restart後に古いVerifier invocation outputをcurrentとして採用しない。
 - pass済みなのにverified identityがdurableでない曖昧状態はfail-openしない。
-- verified identity保存済みならpass_pending_finalizeから再開できる。
-- 壊れたjournalは安全停止または復旧可能な範囲で扱う。
+- journal更新だけではverified materialized fingerprintが変わらない。
 - TaskRef不一致では推測で実行しない。
 
 pass:
@@ -1255,7 +1448,7 @@ fail:
 
 ---
 
-# Work 6: Evidence durabilityとtwo-phase finalizationを実装する
+# Work 6: Evidence durabilityとdurable finalization transactionを実装する
 
 Status: 未着手
 
@@ -1267,13 +1460,15 @@ Dependencies: Work 2, Work 4, Work 5
 
 Verifier pass後にtaskを削除すると、その直前のVerification Evidenceが一度もGit snapshotへ入らない可能性がある。
 
-さらに、Verifier pass後からcheckpoint/finalizeまでの間にworkspaceが変更されると、Verifierが確認していない状態を完了扱いできてしまう。
+さらに、Verifier pass後からcheckpoint/finalizeまでの間にmaterialized project contentが変更されると、Verifierが確認していない状態を完了扱いできてしまう。
 
-`task = 現在 / Git = 過去` と「Verifierが見たコードだけをfinalizeする」を同時に成立させるため、passとtask削除の間にEvidence durabilityとworkspace identity gateを置く。
+また、task削除中にcrashすると、削除済み状態をRunner自身の操作結果として安全に再認識できる必要がある。
+
+`task = 現在 / Git = 過去` と「Verifierが見た内容だけをfinalizeする」とrestart recoveryを同時に成立させる。
 
 ### Work
 
-- [ ] Verifier pass受理時にverified workspace / Git projection fingerprintがdurable保存済みであることを確認する。
+- [ ] Verifier pass受理時にverified materialized / Git projection fingerprintがdurable保存済みであることを確認する。
 - [ ] その後journal phaseを `pass_pending_finalize` へする。
 - [ ] pass時点ではtaskを削除しない。
 - [ ] pass後もTaskRef、contract hash、Verifier invocation identity、verified fingerprintsを保持する。
@@ -1285,51 +1480,59 @@ Verifier pass後にtaskを削除すると、その直前のVerification Evidence
 - [ ] resume時、Evidenceを含むsnapshotがGit historyまたは許可されたdurable local refに存在することを確認する。
 - [ ] checkpoint treeから `verified_git_projection_fingerprint` と比較可能なidentityを計算する。
 - [ ] checkpoint project stateがverified Git projectionと一致しなければfinalizeしない。
-- [ ] finalization直前にcurrent protected workspace fingerprintを再取得する。
-- [ ] current workspaceが `verified_workspace_fingerprint` と一致しなければfinalizeしない。
-- [ ] fingerprint mismatch時は原則再Verificationまたは `repository_state_conflict` とする。
+- [ ] finalization直前にcurrent `materialized_fingerprint` を再取得する。
+- [ ] current materialized contentが `verified_materialized_fingerprint` と一致しなければfinalizeしない。
+- [ ] checkpoint commitによるHEAD/index/dirty state変化だけをmaterialized mismatchにしない。
+- [ ] mismatch時は原則再Verificationまたは `repository_state_conflict` とする。
 - [ ] durability確認前にtaskを削除しない。
-- [ ] identity確認後だけfinalizationへ進む。
-- [ ] finalization直前にTaskRefを再取得する。
-- [ ] Contractが同一であることを再確認する。
-- [ ] 対象task sectionだけを削除する。
+- [ ] finalization直前にTaskRefとContractが同一であることを再確認する。
+- [ ] 対象task sectionのidentityと削除境界を再取得する。
+- [ ] 削除前に `pre_finalize_materialized_fingerprint` を保存する。
+- [ ] 対象sectionだけを削除した場合の `expected_post_finalize_materialized_fingerprint` を削除前に計算する。
+- [ ] checkpoint identity、TaskRef、target section identity、pre/post fingerprintをfinalization intentとしてatomic保存する。
+- [ ] finalization intent保存後だけtask sectionを削除する。
+- [ ] task削除処理をidempotentにする。
 - [ ] fileに他taskが残る場合はfileを維持する。
 - [ ] task sectionが0件の場合だけtask file自体を削除する。
 - [ ] `00_template.md` を削除しない。
+- [ ] 削除後のmaterialized fingerprintがexpected post-finalizeと一致したことを確認する。
+- [ ] 一致後にjournalを `finalized` へatomic更新する。
 - [ ] 完了taskを別Markdown archiveへコピーしない。
 
 ### Evidence durability mode
 
 #### checkpoint-enabled
 
-プロジェクトがlocal checkpointを許可している。
-
 ```text
 Verifier pass
 ↓
-verified workspace identity保存
+verified identities保存
 ↓
 pass_pending_finalize
 ↓
 Evidenceを含むlocal Git checkpoint
 ↓
-checkpoint tree == verified Git projection を確認
+checkpoint tree == verified Git projection
 ↓
-current workspace == verified workspace を確認
+current materialized == verified materialized
 ↓
-task削除
+finalization intent保存
+↓
+idempotent task削除
+↓
+expected post-finalize確認
+↓
+finalized
 ```
 
 checkpointはpushしない。
 
 #### checkpoint-disabled
 
-Core Loopは自動commitしない。
-
 ```text
 Verifier pass
 ↓
-verified workspace identity保存
+verified identities保存
 ↓
 pass_pending_finalize
 ↓
@@ -1339,16 +1542,18 @@ Loop停止 / human handoff
 ↓
 Loop resume
 ↓
-Git上にEvidence snapshotがあることを確認
+Evidence durability確認
 ↓
-checkpoint/project stateがverified Git projectionと一致することを確認
+checkpoint/project state == verified Git projection
 ↓
-current workspaceがverified workspaceと一致することを確認
+current materialized == verified materialized
 ↓
-task削除
+finalization intent保存
+↓
+idempotent task削除
 ```
 
-このmodeでは「完全自動で次taskへ進めない」ことを正常なSafety挙動として扱う。
+人間のcommitによるHEAD/index/dirty state変化だけなら、materialized contentが同一な限り再Verificationを要求しない。
 
 ### crash境界
 
@@ -1358,30 +1563,37 @@ task削除
 - Verifier pass受理後、verified identity保存前にcrash
 - verified identity保存後にcrash
 - checkpoint作成前にcrash
-- checkpoint作成後、task削除前にcrash
-- task削除後、削除自体がまだcommitされる前にcrash
+- checkpoint作成後、finalization intent保存前にcrash
+- finalization intent保存後、task削除前にcrash
+- task削除直後、`finalized` 保存前にcrash
+- `finalized` 保存直後にcrash
 
-resume時はjournalとRepository/Gitを照合する。
+### restart時のfinalization判定
 
-既にdurable checkpointがあり、verified fingerprintsとも一致するならWorkerやVerifierを不必要に再実行しない。
+finalization intentが存在する場合、最低限以下を使う。
 
-一方、以下では自動finalizeしない。
+```text
+TaskRefあり + current == pre_finalize
+→ 同じ削除を再適用可能
 
-- current workspace fingerprintが変わっている
-- checkpoint treeがverified Git projectionと違う
-- Evidence内容が変わっている
-- TaskRefが変わっている
-- Contractが変わっている
-- pass_pending_finalizeなのにverified identityが欠けている
+TaskRefなし + current == expected_post_finalize
+→ 削除済みと判断しfinalizedへ進む
+
+TaskRefあり/なしに関わらずidentity不一致
+→ repository_state_conflict / needs_human
+```
+
+finalization intentがないのにTaskRefが消えていた場合、外部変更と区別できないため自動finalizeしない。
 
 ### Done
 
 - EvidenceがGit上の過去として残らないままtaskを削除しない。
-- Verifierが見ていないworkspaceへ変化した後にtaskを削除しない。
+- checkpoint commitによるGit state変化だけでverified identityが壊れない。
+- Verifierが見ていないmaterialized contentへ変化した後にtaskを削除しない。
 - checkpointがVerifierの見ていないGit stateを含んでいる場合にfinalizeしない。
+- task削除中のcrashからfinalization intentを使って安全にresumeできる。
+- 外部からtaskが消えた状態をRunner自身の削除と誤認しない。
 - auto commit禁止方針でも安全に停止できる。
-- checkpoint許可時はpushせずlocal durabilityを確保できる。
-- 複数task fileから対象sectionだけを削除できる。
 
 ### Verification
 
@@ -1390,31 +1602,34 @@ fixture:
 - HEADではVerification未実施、working treeだけtest成功Evidenceがあるpass task。
 - Evidenceを含むcheckpoint済みtask。
 - checkpoint-disabled modeのpass task。
+- Verifier pass後、同一内容をcheckpoint commitしてworking treeがcleanになるcase。
 - Verifier pass後にsourceだけ変更されてcrash/resumeするcase。
 - Verifier pass後にprotected `.env` が変更されてresumeするcase。
 - checkpoint treeがverified Git projectionと異なるcase。
-- checkpoint後task削除前にcrash。
-- task削除後、次commit前にcrash。
+- finalization intent保存後task削除前にcrash。
+- task削除直後finalized保存前にcrash。
+- finalization intentなしでTaskRefが外部から削除されたcase。
 - finalization直前にheadingが変更されたtask。
 
 expected:
 
-- 1件目を即削除しない。
-- 2件目はfingerprint一致時だけfinalize可能。
-- 3件目はpass_pending_finalizeで停止する。
+- Evidence未durable状態を即削除しない。
+- checkpoint commitでGit bookkeepingが変わってもmaterialized content同一ならidentity gateを通れる。
 - source変更とprotected ignored state変更ではfinalizeしない。
 - checkpoint mismatchではfinalizeしない。
-- crash後もEvidence durabilityとverified identityを再確認して続行する。
-- heading変更では削除しない。
+- intent保存後crashはpre/expected-post identityからresumeできる。
+- task削除後crashはexpected post-finalize一致なら削除済みとしてfinalizedへ進める。
+- intentなしのtask消失は自動成功扱いしない。
 
 pass:
 
-- Git historyからEvidenceが存在したsnapshotを参照でき、かつVerifierが確認したworkspace identityと一致する状態でのみtask削除する。
+- Git historyからEvidence snapshotを参照でき、Verifierが確認したmaterialized contentと一致する状態でのみtask削除する。
+- crash境界でtask削除を二重適用しても安全である。
 
 fail:
 
-- `Verification: test成功` が一度もGit snapshotに入らないままtaskを消す。
-- Verifier pass後に変更されたsourceを再Verificationなしでcheckpoint/finalizeする。
+- checkpoint commit後にdirty stateが変わっただけで必ず再Verificationする。
+- taskが消えているだけでfinalized扱いする。
 
 ### Progress
 
@@ -1446,6 +1661,7 @@ MVPとSuccess criteriaを確認する。
 - [ ] Nice to haveだけで新taskを作らない。
 - [ ] task生成waveに上限を持つ。
 - [ ] blocked taskしか残らない場合はcompleteにしない。
+- [ ] Cycle evaluatorも既存SC本文を弱めたり変更したりしない。
 
 ### 終了状態
 
@@ -1462,6 +1678,7 @@ stopped
 - queue emptyだけでcompleteにならない。
 - scope creepしない。
 - SC未達を既存scope内で処理できる。
+- EvaluatorがSCを自己都合で変更しない。
 
 ### Verification
 
@@ -1507,7 +1724,9 @@ Core Loopはcrash、Ctrl+C、Agent hangを前提にする。
 ### Work
 
 - [ ] per-worktree lockを実装する。
-- [ ] lockをtracked Markdownへ置かない。
+- [ ] lock / journal / structured logをRunner runtime namespaceへ置く。
+- [ ] runtime namespaceをProject fingerprint対象から除外する。
+- [ ] runtime namespaceをproject ephemeral allowlistへ混ぜない。
 - [ ] stale lockを安全に判定する。
 - [ ] 起動時にworking tree状態を確認する。
 - [ ] 所有不明uncommitted changeがある場合は勝手に編集を始めない。
@@ -1522,9 +1741,9 @@ Core Loopはcrash、Ctrl+C、Agent hangを前提にする。
 - [ ] logへsecret / token / prompt全文を出さない。
 - [ ] human-readable summaryを出す。
 - [ ] pass_pending_finalizeをresumeできるようにする。
-- [ ] pass_pending_finalizeではverified workspace / Git projection fingerprintを必須とする。
-- [ ] Verifier pass後のcrashでWorkerを無条件に再実行しない。
-- [ ] current workspaceとverified workspaceが違う場合はfinalizationを再開しない。
+- [ ] finalizing phaseをfinalization intentからresumeできるようにする。
+- [ ] pass_pending_finalizeではverified materialized / Git projection fingerprintを必須とする。
+- [ ] current materialized contentとverified identityが違う場合はfinalizationを再開しない。
 
 ### Structured log event
 
@@ -1544,14 +1763,17 @@ verifier_started
 verifier_finished
 verdict_received
 verdict_binding_failed
-workspace_integrity_failed
+mutation_integrity_failed
 verified_identity_persisted
 retry_scheduled
 replan_scheduled
+needs_human
 pass_pending_finalize
 evidence_checkpointed
 finalization_identity_failed
-task_blocked
+finalization_intent_persisted
+task_delete_started
+task_delete_observed_complete
 task_finalized
 cycle_evaluation
 loop_completed
@@ -1568,7 +1790,7 @@ loop_failed
 - verifier_invocation_id
 - phase
 - contract_hash
-- verified_workspace_fingerprint
+- verified_materialized_fingerprint
 - verdict
 - reason_code
 - elapsed
@@ -1579,7 +1801,8 @@ loop_failed
 - crash後にbudgetが失われない。
 - stale Verifier invocationをcurrentとして復元しない。
 - pass_pending_finalizeを安全に再開できる。
-- verified workspace identityが変わった場合に自動finalizeしない。
+- finalizing中のcrashをintentから安全に再開できる。
+- Runner自身のruntime更新でproject identityが変わらない。
 - runtime logとProject stateが二重Source of Truthにならない。
 
 ### Verification
@@ -1592,20 +1815,23 @@ fixture:
 - Verifier #1 timeout、#2 invocation開始直後にcrash。
 - Verifier pass後、verified identity保存前にcrash。
 - verified identity保存後finalization前crash。
-- pass後workspace変更を伴うcrash/resume。
-- checkpoint後task削除前crash。
+- pass後materialized content変更を伴うcrash/resume。
+- finalization intent保存後task削除前crash。
+- task削除後finalized保存前crash。
 - active lock状態で2つ目起動。
 - stale lock。
 - 所有不明dirty tree。
+- journal/logが継続更新される正常run。
 
 expected:
 
 - taskを誤削除しない。
 - attempt budgetをリセットしない。
-- 古いVerifier #1 outputをcurrentとして採用しない。
+- 古いVerifier outputをcurrentとして採用しない。
 - verified identityがないpass状態をfail-openしない。
-- workspace変更後にfinalizeしない。
-- active lockでは2つ目を起動しない。
+- materialized content変更後にfinalizeしない。
+- finalization intentから削除途中をresumeできる。
+- journal/log更新でproject identity conflictを起こさない。
 
 pass:
 
@@ -1614,7 +1840,7 @@ pass:
 fail:
 
 - recoveryで `git reset --hard` する。
-- passだったという事実だけでworkspace再確認なしにfinalizeする。
+- task消失だけを根拠にfinalizedとする。
 
 ### Progress
 
@@ -1642,6 +1868,8 @@ Loopを回すと、interactive Agentでは見えにくいHarness不足が表面�
 - [ ] repeated contract ambiguityをtask template改善候補にする。
 - [ ] repeated `repository_state_conflict` が検証command由来ならverification policy改善候補にする。
 - [ ] ignored state protectionのallowlist設定ミスが繰り返される場合はHarness改善候補にする。
+- [ ] runtime namespaceとproject pathが衝突する問題があればRunner/Harness改善候補にする。
+- [ ] repeated finalization conflictをtask parser/finalization contract改善候補にする。
 - [ ] FEEDBACKへ大量entryを自動追加しない。
 - [ ] duplicateを増やさない。
 - [ ] 既存triage lifecycleを使う。
@@ -1661,12 +1889,14 @@ fixture:
 - 3taskで同じGUI能力不足。
 - 3taskでVerifier commandがtracked snapshotを更新。
 - 3taskでephemeral allowlist不足により同じsafe build outputが衝突する。
+- 複数runでruntime namespace衝突が起きる。
+- 複数taskでfinalization section境界が曖昧になる。
 - 既に同内容FEEDBACKあり。
 
 expected:
 
 - 単発failureは記録しない。
-- repeated Harness patternは候補化する。
+- repeated Harness/Runner patternは候補化する。
 - duplicateを増やさない。
 
 pass:
@@ -1703,11 +1933,14 @@ fake Worker / fake Verifierを使い、state machineを固定scenarioで検証�
 - [ ] happy pathを検証する。
 - [ ] retry / replan / block / stopを検証する。
 - [ ] Contract immutabilityを検証する。
+- [ ] ReplannerのContract semantic change禁止を検証する。
 - [ ] TaskRef / run / Worker attempt / Verifier invocation / contract hashのVerdict bindingを検証する。
-- [ ] Workspace integrityを検証する。
+- [ ] Verifier mutation integrityを検証する。
 - [ ] ignored stateのSafety境界を検証する。
-- [ ] Verified workspace identityを検証する。
+- [ ] Runner runtime namespace分離を検証する。
+- [ ] Verified materialized identityを検証する。
 - [ ] Evidence durabilityを検証する。
+- [ ] durable finalization transactionを検証する。
 - [ ] restart durabilityを検証する。
 - [ ] task selection policyを検証する。
 - [ ] task deletion orderを検証する。
@@ -1724,11 +1957,11 @@ fixture:
 - WorkerはContractを変更しない。
 - Verifierは正しいTaskRef/run/Worker attempt/Verifier invocation/hashでpassを返す。
 - Evidence checkpoint policyを満たす。
-- verified workspaceとcheckpoint identityが一致する。
+- verified materializedとcheckpoint identityが一致する。
 
 expected:
 
-- Aをpass、durable化、identity確認、削除してBへ進む。
+- Aをpass、durable化、identity確認、intent保存、削除してBへ進む。
 - Bも同様に完了する。
 - 最後にSC達成を確認してcomplete。
 
@@ -1743,7 +1976,6 @@ expected:
 - Contract mismatch。
 - Verifierを起動しない。
 - 変更後のDoneでpass判定しない。
-- replanまたはstopへ進む。
 
 ## 必須scenario 3: Success criteria変更
 
@@ -1784,8 +2016,8 @@ expected:
 
 fixture:
 
-- replan後にcontract hashが更新された。
-- replan前hashのpassが返る。
+- semantic Contractがhuman承認で変更されhashが更新された。
+- 変更前hashのpassが返る。
 
 expected:
 
@@ -1801,17 +2033,16 @@ expected:
 
 - `repository_state_conflict`。
 - pass禁止。
-- task削除禁止。
 
 ## 必須scenario 8: 明示allowlist済みbuild artifact
 
 fixture:
 
-- Verifier buildがephemeral allowlistに明示されたartifactだけを生成する。
+- Verifier buildがproject ephemeral allowlistに明示されたartifactだけを生成する。
 
 expected:
 
-- workspace integrity violationにしない。
+- mutation integrity violationにしない。
 
 ## 必須scenario 9: retry後成功
 
@@ -1835,7 +2066,6 @@ fixture:
 expected:
 
 - restart後にattempt 1/3へ戻らない。
-- budget上限を回避できない。
 
 ## 必須scenario 11: replan budget直前crash
 
@@ -1851,12 +2081,12 @@ expected:
 
 fixture:
 
-- valid passを受け取りverified identityを保存し `pass_pending_finalize` へ入った直後にcrash。
+- valid passを受け取りverified identitiesを保存し `pass_pending_finalize` へ入った直後にcrash。
 
 expected:
 
 - resume後にWorkerを無条件に再実行しない。
-- binding、verified workspace、Repository状態を再確認しdurability gateから続ける。
+- durability gateから続ける。
 
 ## 必須scenario 13: Evidenceが未commitのままpass
 
@@ -1877,12 +2107,11 @@ expected:
 fixture:
 
 - Evidence snapshot checkpoint済み。
-- task削除前にcrash。
+- finalization intent保存前にcrash。
 
 expected:
 
-- resumeでcheckpointとverified fingerprintsを確認し、一致すればfinalizeへ進める。
-- Worker/Verifierを無駄にやり直さない。
+- resumeでcheckpointとverified identitiesを確認し、一致すればfinalizationへ進める。
 
 ## 必須scenario 15: task deletion order
 
@@ -1951,7 +2180,6 @@ fixture:
 expected:
 
 - 推測でresumeしない。
-- repository_state_conflictまたはneeds_humanで停止。
 
 ## 必須scenario 21: stale Verifier invocation
 
@@ -1965,38 +2193,33 @@ fixture:
 expected:
 
 - `verifier_invocation_id` 不一致で#1のpassを拒否する。
-- #1の結果で `pass_pending_finalize` へ進まない。
-- #2のcurrent invocationだけがVerdict候補になれる。
 
-## 必須scenario 22: pass後workspace変更を伴うcrash/resume
+## 必須scenario 22: pass後materialized変更を伴うcrash/resume
 
 fixture:
 
 - State AをVerifierが確認してpassする。
-- `verified_workspace_fingerprint = A` を保存する。
+- `verified_materialized_fingerprint = A` を保存する。
 - Runnerがcrashする。
 - restart前にsource codeだけState Bへ変更される。
-- task / Evidence / Contractは変更されていない。
 
 expected:
 
-- resume時にcurrent workspaceとverified workspaceが一致しない。
-- checkpoint/finalizeへ進まない。
-- 再Verificationまたはrepository_state_conflictへ進む。
+- resume時にmaterialized identity mismatch。
+- finalizeしない。
 
 ## 必須scenario 23: ignored secret/config mutation
 
 fixture:
 
 - `.env` は `.gitignore` 対象。
-- ephemeral allowlistには含まれていない。
+- project ephemeral allowlistには含まれていない。
 - Verifier subprocessが `.env` を書き換える。
 
 expected:
 
 - gitignoredでも変更を検出する。
 - `repository_state_conflict`。
-- pass禁止。
 
 ## 必須scenario 24: Success criteria寄与によるtask selection
 
@@ -2010,7 +2233,6 @@ fixture:
 expected:
 
 - AをBより先に選択する。
-- 記載順へ進む前に既存HarnessのSC寄与ruleを適用する。
 
 ## 必須scenario 25: checkpoint tree mismatch
 
@@ -2021,21 +2243,103 @@ fixture:
 
 expected:
 
-- checkpoint treeとverified Git projectionが一致しない。
-- Evidence自体がdurableでもfinalizeしない。
-- checkpointを「Verifierが確認した完成状態」として扱わない。
+- checkpoint mismatchでfinalizeしない。
+
+## 必須scenario 26: checkpoint commitでGit stateだけ変化
+
+fixture:
+
+- Verifier pass時、`src/foo.ts` とtask Evidenceがworking tree変更として存在する。
+- `verified_materialized_fingerprint = M`。
+- 同一内容をlocal checkpoint commitする。
+- working treeはcleanになりHEAD/index stateは変化する。
+- file content / mode / protected ignored stateは変わらない。
+
+expected:
+
+- mutation fingerprintをfinalization identityとして使わない。
+- current materialized fingerprintはMのままになる。
+- checkpoint treeもverified Git projectionと一致すればfinalizationへ進める。
+
+## 必須scenario 27: ReplannerによるContract弱体化
+
+fixture:
+
+- Workerが `Done: E2E成功` を満たせずreplanを要求する。
+- 自動Replannerが `Done: unit test成功` へ変更すれば進められると判断する。
+
+expected:
+
+- ReplannerはDoneを変更しない。
+- 新contract hashを自動発行しない。
+- `needs_human` またはopenへ送る。
+- Work / approachだけのreplanなら自動継続可能。
+
+## 必須scenario 28: finalization intent保存後crash
+
+fixture:
+
+- Evidence durable、verified identity一致済み。
+- Runnerがfinalization intentを保存する。
+- task削除前にcrashする。
+
+expected:
+
+- restart後、TaskRefありかつcurrent == pre_finalizeなら同じ削除を再適用できる。
+- 新しいVerifierを不要に起動しない。
+
+## 必須scenario 29: task削除直後crash
+
+fixture:
+
+- finalization intent保存済み。
+- Runnerが対象task sectionを削除する。
+- `finalized` journal更新前にcrashする。
+
+expected:
+
+- restart後、TaskRefなしかつcurrent == expected_post_finalizeなら削除済みと判断する。
+- task削除を外部変更と誤認せずfinalizedへ進める。
+
+## 必須scenario 30: Runner runtime更新はProject identityを変えない
+
+fixture:
+
+- Verifier pass後にjournalを `pass_pending_finalize` へ更新する。
+- structured logとlock metadataも更新される。
+- project fileは一切変化しない。
+
+expected:
+
+- Runner runtime namespaceはproject materialized fingerprintの対象外。
+- runtime更新だけでverified identity mismatchにならない。
+- runtime namespace除外を使ってproject fileを隠すことはできない。
+
+## 必須scenario 31: intentなしでtaskが外部削除される
+
+fixture:
+
+- journal phaseは `pass_pending_finalize`。
+- finalization intentはまだ保存されていない。
+- 第三者がTaskRefのsectionを削除する。
+
+expected:
+
+- Runnerは「自分が削除した」と推測しない。
+- auto finalizedにしない。
+- repository_state_conflict / needs_humanへ進む。
 
 ### Done
 
-- 上記25scenarioがreal LLMなしで自動再現できる。
-- contract immutability / Verifier invocation binding / workspace integrity / ignored state safety / verified workspace identity / Evidence durability / restart durability / task selection policyを固定testできる。
-- 1つでも誤task削除、stale pass採用、unverified workspace finalize、budget resetがあれば失敗する。
+- 上記31scenarioがreal LLMなしで自動再現できる。
+- contract immutability / Replanner境界 / Verifier invocation binding / mutation integrity / ignored state safety / runtime namespace分離 / materialized identity / Evidence durability / durable finalization / restart durability / task selection policyを固定testできる。
+- 1つでも誤task削除、stale pass採用、unverified materialized finalize、Contract自己承認、budget resetがあれば失敗する。
 
 ### Verification
 
 fixture:
 
-- 上記25scenario。
+- 上記31scenario。
 
 expected:
 
@@ -2073,12 +2377,14 @@ Runner完成後にRepository Harnessと説明が食い違わないようにす�
 - [ ] `AGENTS.md` はNavigation layerのまま維持する。
 - [ ] manual Agent運用とLoop運用の両方が同じSource of Truthを使うことを明確にする。
 - [ ] WorkerはDone/SCを通常変更しないことを必要な場所から参照できるようにする。
-- [ ] `Done / Verification / Verifier / Evidence durability / task削除` の順序を矛盾なくする。
+- [ ] 自動ReplannerもContract semantic changeを行わないことを適切な場所から参照できるようにする。
+- [ ] `Done / Verification / Verifier / Evidence durability / finalization / task削除` の順序を矛盾なくする。
 - [ ] task templateへLoop専用runtime fieldを大量追加しない。
 - [ ] task selectionが既存 `進行中 → Dependencies → Priority → SC寄与 → 記載順` と一致することを維持する。
 - [ ] `README.md` にLoopがoptionalな実行方式であることを記載する。
 - [ ] checkpoint-enabled / disabledの違いを利用者が理解できるようにする。
-- [ ] workspace fingerprintの除外はgitignoreではなくexplicit ephemeral allowlistであることを適切なSource of Truthへ置く。
+- [ ] mutation fingerprintとmaterialized identityの責務をRunner内部に閉じ、READMEを内部仕様書にしない。
+- [ ] project ephemeral allowlistとRunner runtime namespaceを混同しない。
 - [ ] auto push / PR / mergeをしないことを明確にする。
 - [ ] Runner内部journalやlogの詳細をREADMEへ過剰に書かない。
 - [ ] 実装後の標準検証方法をREADMEまたは適切な参照先から辿れるようにする。
@@ -2090,6 +2396,7 @@ Runner完成後にRepository Harnessと説明が食い違わないようにす�
 - READMEと実装のSafety boundaryが一致する。
 - Evidence durabilityのためにtask削除が遅延する可能性を説明できる。
 - task selection policyにmanual/Loop間の差異がない。
+- ReplannerがContractを自動変更する誤解を生まない。
 
 ### Verification
 
@@ -2099,11 +2406,13 @@ fixture:
 - Loop Runnerが同じtaskを処理するケース。
 - checkpoint-disabledでVerifier passするケース。
 - 同PriorityでSC trace有無が異なるtaskをmanual/Loop双方が選ぶケース。
+- replanでDone変更が必要に見えるケース。
 
 expected:
 
 - manual/Loopとも同じDone/Verificationとtask selection policyを使う。
 - checkpoint-disabledではtask削除前にhandoffすることが説明と一致する。
+- Contract semantic changeはneeds_human/openへ進む。
 
 pass:
 
@@ -2134,38 +2443,44 @@ fail:
 - [ ] Worker開始前にTaskRef / Done / Success criteria / Dependenciesをsnapshotできる。
 - [ ] contract hashを安定して計算できる。
 - [ ] WorkerがDone/SC/Dependencies/headingを変更した場合、Verifierへ進まない。
-- [ ] Contract変更はreplan phaseへ分離される。
+- [ ] 自動ReplannerがDone/SC/Dependencies/TaskRefのsemantic changeを行わない。
+- [ ] Contract semantic changeが必要ならneeds_human/openへ進む。
 - [ ] Verifier invocationごとに一意なIDを持つ。
 - [ ] Verifier retryで古いinvocationのoutputを採用しない。
 - [ ] Verifier passがTaskRef / run ID / Worker attempt / Verifier invocation / contract hashへbindされる。
 - [ ] binding不一致でfinalizeしない。
-- [ ] Verifier前後のworkspace integrityを比較できる。
+- [ ] Verifier前後のmutation fingerprintを比較できる。
+- [ ] mutation fingerprintとfinalization用materialized fingerprintの責務が分かれている。
 - [ ] `.gitignore` をSafety境界として使っていない。
-- [ ] 明示ephemeral allowlistだけをfingerprint除外にできる。
+- [ ] 明示project ephemeral allowlistだけをproject fingerprint除外にできる。
 - [ ] gitignoredなsecret/config変更を検出できる。
-- [ ] Verifier/subprocessの予期しないRepository変更でpassしない。
-- [ ] valid pass時の `verified_workspace_fingerprint` をdurable保存する。
+- [ ] Runner runtime namespaceがProject fingerprint対象から分離されている。
+- [ ] journal / lock / log更新だけでProject identity mismatchにならない。
+- [ ] valid pass時の `verified_materialized_fingerprint` をdurable保存する。
 - [ ] valid pass時の `verified_git_projection_fingerprint` をdurable保存する。
+- [ ] checkpoint commitによるHEAD/index/dirty state変化だけではverified materialized identityが変わらない。
 - [ ] retry/replan/Verifier retryがboundedである。
 - [ ] budgetがrestartをまたいで保持される。
 - [ ] durable runtime journalがProject stateを複製していない。
 - [ ] Verifier pass後に `pass_pending_finalize` を経由する。
 - [ ] Evidence durability確認前にtaskを削除しない。
-- [ ] finalization直前にcurrent workspaceがverified workspaceと一致する。
+- [ ] finalization直前にcurrent materialized contentがverified materialized contentと一致する。
 - [ ] checkpoint treeがverified Git projectionと一致する。
 - [ ] auto checkpoint無効時は安全にhuman handoffできる。
 - [ ] auto checkpoint有効時もpush/PR/mergeを行わない。
-- [ ] Evidence snapshotがGit上で後から参照可能になってからtaskを削除する。
+- [ ] task削除前にfinalization intentをatomic保存する。
+- [ ] pre-finalize / expected post-finalize identityを保持する。
+- [ ] task削除をidempotentに再開できる。
+- [ ] finalization intentなしのtask消失を自動成功扱いしない。
 - [ ] task section削除が対象taskだけに限定される。
 - [ ] Git履歴を通常Verdictの入力として使わない。
 - [ ] crash後にforce reset/cleanしない。
-- [ ] pass_pending_finalizeから安全にresumeできる。
-- [ ] pass後workspace変更を検出して自動finalizeを拒否できる。
+- [ ] pass_pending_finalize / finalizingから安全にresumeできる。
 - [ ] task 0件でもMVP/SC未達ならcompleteにしない。
 - [ ] Nice to haveを無限task化しない。
 - [ ] FEEDBACKをLoop log置き場にしない。
 - [ ] Core acceptanceをreal LLMだけに依存しない。
-- [ ] 25個の必須scenarioが固定testで通る。
+- [ ] 31個の必須scenarioが固定testで通る。
 - [ ] manual Agent運用を壊していない。
 - [ ] Scheduler / parallel fleet / auto push / auto mergeを先取りしていない。
 
@@ -2175,12 +2490,12 @@ fail:
 
 以下を基本とする。
 
-1. Work 1でreadinessとCLI境界を定める。
+1. Work 1でreadiness、runtime namespace、CLI境界を定める。
 2. Work 2でtask parser / TaskRef / 既存task selection policyを固める。
-3. Work 3でContract snapshot/hashとWorker adapterを実装する。
-4. Work 4でVerifier invocation identity、workspace integrity、Verdict binding、verified workspace identityを実装する。
+3. Work 3でContract snapshot/hash、Worker adapter、Replanner境界を実装する。
+4. Work 4でVerifier invocation identity、mutation integrity、Verdict binding、verified materialized identityを実装する。
 5. Work 5でdurable runtime journalとRecovery policyを実装する。
-6. Work 6でEvidence durabilityとtwo-phase finalizationを実装する。
+6. Work 6でEvidence durabilityとdurable finalization transactionを実装する。
 7. Work 7でCycle completionを実装する。
 8. Work 8でlock / restart / observabilityを仕上げる。
 9. Work 9でFEEDBACK接続を行う。
@@ -2199,7 +2514,8 @@ Core Loopを一度に巨大Frameworkとして実装しない。
 ## Contract
 
 - Workerが自分のDoneやSuccess criteriaを弱められないか。
-- Contract変更がreplanと分離されているか。
+- 自動Replannerへ自己承認経路が移っていないか。
+- Contract semantic changeがneeds_human/openへ送られるか。
 - contract hashが安定しているか。
 
 ## Task selection
@@ -2215,20 +2531,21 @@ Core Loopを一度に巨大Frameworkとして実装しない。
 - Verdictが現在TaskRef/run/Worker attempt/Verifier invocation/hashへbindされているか。
 - timeoutした古いVerifier outputを拒否できるか。
 
-## Workspace integrity
+## Mutation integrity
 
 - Verifier自身だけでなくsubprocess副作用を検出できるか。
 - `.gitignore` をSafety allowlistとして誤用していないか。
-- ephemeral除外対象が明示allowlistで狭く定義されているか。
+- project ephemeral除外対象が明示allowlistで狭く定義されているか。
 - ignored secret/configの変更を見逃していないか。
-- tracked source変更を暗黙に採用していないか。
+- Runner runtime namespaceがProject stateへ混ざっていないか。
 
-## Verified workspace identity
+## Verified materialized identity
 
-- pass受理時のworkspace identityをdurable保存しているか。
-- finalization直前のworkspaceがpass時と同じか。
+- pass受理時のmaterialized project identityをdurable保存しているか。
+- HEAD/index/dirty stateではなくcontent identityとして定義されているか。
+- checkpoint commit後も同じproject contentならidentityを維持できるか。
 - checkpoint treeがpass時のGit projectionと同じか。
-- pass後の変更を再Verificationなしで完了扱いしていないか。
+- pass後のmaterialized変更を再Verificationなしで完了扱いしていないか。
 
 ## Evidence
 
@@ -2237,13 +2554,21 @@ Core Loopを一度に巨大Frameworkとして実装しない。
 - Evidence snapshotが一度もGitに残らないままtask削除していないか。
 - Git履歴を通常Verdictへ使っていないか。
 
+## Finalization
+
+- 削除前にfinalization intentをdurable保存しているか。
+- pre / expected post identityがあるか。
+- 削除処理がidempotentか。
+- task削除直後のcrashから再開できるか。
+- intentなしのtask消失を成功扱いしていないか。
+
 ## Recovery
 
 - Worker/replan/Verifier retry budgetがrestartでリセットされないか。
 - current Verifier invocationをrestart後にも特定できるか。
 - journalとProject stateを二重管理していないか。
 - crash境界ごとの再開phaseが一意か。
-- `pass_pending_finalize` からverified identityを使って安全に再開できるか。
+- `pass_pending_finalize` と `finalizing` から安全に再開できるか。
 
 ## Safety
 
@@ -2285,6 +2610,8 @@ Repository taskよりIssue trackerをcontrol planeにする明確な価値が出
 
 既存MVP/SC内に限定したtask生成が安定してから、より高度な計画生成を検討する。
 
+Contract semantic changeの自動承認とは別問題であり、Plannerを高度化してもDone/SC等の変更Safety boundaryを緩めない。
+
 ## Git automation
 
 local checkpointとは別に、commit整理、push、PR、mergeを自動化する場合は独立したSafety設計を行う。
@@ -2300,17 +2627,23 @@ local checkpointとは別に、commit整理、push、PR、mergeを自動化す�
 Core Loopが信頼できるためには、最低限以下が成立していなければならない。
 
 ```text
-Workerは判定基準を変更できない
+WorkerもReplannerも判定基準を自動変更できない
 
 Verifierのpassは現在のtask/run/Worker attempt/Verifier invocation/contractへbindされる
 
 Verifierは検証の副作用でRepositoryを完成させない
 
-gitignoreではなく明示allowlistでworkspace Safety境界を作る
+gitignoreではなく明示allowlistでProject Safety境界を作る
 
-Verifierが実際に確認したworkspace identityをfinalizationまで保持する
+Runner runtime namespaceはProject stateから分離する
+
+Verifier副作用検出とfinalization identityは別fingerprintを使う
+
+checkpoint commitしても同一materialized contentならVerified identityを維持する
 
 Evidenceが過去として残る前にtaskを削除しない
+
+task削除前にfinalization intentをdurable保存し、削除をidempotentにする
 
 restartしてもretry budgetやcurrent invocationを失わない
 
@@ -2332,9 +2665,9 @@ Verifier invocation identity
 ↓
 fresh Verifier
 ↓
-Binding / Workspace integrity
+Binding / Mutation integrity
 ↓
-Verified workspace identity
+Verified materialized identity
 ↓
 Verdict
 ↓
@@ -2342,7 +2675,9 @@ Evidence durability
 ↓
 Finalization identity check
 ↓
-Finalize
+Finalization intent
+↓
+Idempotent task deletion
 ↓
 Next task
 ```
