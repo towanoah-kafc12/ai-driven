@@ -194,7 +194,9 @@ DoneとEvidenceを確認
 ↓
 完了判定成立
 ↓
-finalization: docs/03_task/ 全体のDependenciesからWork N参照を除去
+finalization preflight
+↓
+finalization apply: docs/03_task/ 全体のDependenciesからWork N参照を除去
 ↓
 依存が残らなければ Dependencies: なし
 ↓
@@ -221,29 +223,83 @@ cross-file dependencyを許容する。したがって完了taskを削除する�
 
 Task dependencyは一意に解決できる形式で記述する。
 
-- 同一ファイル内のtaskを参照する場合: そのファイル内で一意な正確なH2 task見出しを使う。例: `Work 2`
+- 同一ファイル内のtaskを参照する場合: そのファイル内で一意な**正確なH2 task見出し文字列**を使う。例: `Auth APIを実装する`
 - 別ファイルのtaskを参照する場合: `docs/03_task/` からの相対pathと正確なH2 task見出しを `#` で結ぶ。例: `auth.md#Auth API`、`backend/auth.md#Auth API`
 - 外部条件はtask referenceではないため、通常の説明文として保持し、自動cleanup対象にしない。
 
 同一ファイル内で同名H2が複数存在する、cross-file参照のpathまたは見出しが一意に解決できない、task参照と外部条件を区別できない、といった曖昧さがある場合は推測しない。
 
-その参照を正規化できるまでblock / needs_humanとしてfail-closeする。
+新しいStatus値は増やさず、対象taskを `Status: ブロック` とし、`Progress` にdependency referenceを解決できない理由と人間判断が必要な点を記録して停止する。
 
-例えば、同一ファイルで以下の状態でWork 1が完了した場合、
+`needs_human` のような語を停止理由として使う場合も、taskのStatus値を追加する意味ではない。
+
+### Dependency cleanupはpreflightとapplyを分ける
+
+fail-closeは「target taskを削除しない」だけでは不十分である。
+
+曖昧さやconflictを検出した時点ですでに一部Dependenciesを書き換えている状態も避ける。
+
+finalizationは必ず以下の2段階で行う。
+
+#### Preflight — read-only
 
 ```text
-Work 2: Dependencies: Work 1
-Work 3: Dependencies: Work 1, Work 2
+docs/03_task/ 配下のactive taskをすべて列挙
+↓
+全Dependenciesを読む
+↓
+全task reference / 外部条件を分類する
+↓
+全task referenceを一意に解決する
+↓
+target taskへの参照をすべて列挙する
+↓
+変更予定のDependenciesを計算する
+↓
+ambiguity / conflict / 解決不能が0件であることを確認
 ```
 
-完了判定成立後のfinalizationで以下へ更新する。
+Preflight中はRepositoryの `Dependencies` を**1件も変更しない**。
+
+1件でもambiguity、conflict、解決不能なtask referenceがあれば、mutation 0件のまま停止する。
+
+その場合は対象taskを削除せず `Status: ブロック` とし、`Progress` に理由を残す。
+
+#### Apply
+
+Preflightが完全に成功した場合だけ、計算済みのcleanup planを適用する。
+
+```text
+preflight PASS
+↓
+計算済みDependencies変更を適用
+↓
+docs/03_task/ 全体を再走査
+↓
+target taskへのactive reference = 0 を確認
+↓
+target task削除
+```
+
+Apply中にwrite conflict等が発生した場合もtarget taskは削除せず停止し、現在状態を再確認してから再finalizeする。
+
+preflight結果を無視して途中から推測でcleanupを継続しない。
+
+例えば、同一ファイルで以下の状態で `Work 1: 検証を実行可能な契約へする` が完了した場合、
+
+```text
+Work 2: Dependencies: Work 1: 検証を実行可能な契約へする
+Work 3: Dependencies: Work 1: 検証を実行可能な契約へする, Work 2: 機械検証できる制約を明示する
+```
+
+完了判定成立後のpreflightで全参照を解決し、PASSした場合だけapplyで以下へ更新する。
 
 ```text
 Work 2: Dependencies: なし
-Work 3: Dependencies: Work 2
+Work 3: Dependencies: Work 2: 機械検証できる制約を明示する
 ```
 
-その後にWork 1を削除する。
+その後にtarget taskを削除する。
 
 別ファイルの場合も同様に、例えば `frontend.md` に
 
@@ -251,7 +307,7 @@ Work 3: Dependencies: Work 2
 Dependencies: auth.md#Auth API
 ```
 
-があれば、`auth.md#Auth API` の完了判定成立後、Auth API taskを削除する前に `frontend.md` を更新する。
+があれば、`auth.md#Auth API` の完了判定成立後、preflightを通してからAuth API taskを削除する前に `frontend.md` を更新する。
 
 完了済みtaskをGit履歴から探して「依存解消済み」と推測する運用にはしない。
 
@@ -295,12 +351,18 @@ DoneとEvidenceを評価
 ↓
 完了判定成立
 ↓
-finalization: docs/03_task/ 全体のDependenciesを更新
+finalization preflight（read-only）
+↓
+finalization apply（Dependencies更新）
+↓
+targetへのactive reference = 0
 ↓
 task削除
 ```
 
 Dependencies更新は完了判定の一部ではなく、**完了判定成立後・task削除前のfinalization操作**である。
+
+preflightに失敗した場合はDependenciesを1件も変更しない。
 
 finalization中にblocking conflictや曖昧なdependency referenceを検出した場合はtaskを削除せず停止する。
 
@@ -329,7 +391,8 @@ Verifier modeが明示されていない既存/manual実行は、後方互換の
 → Verification Evidence記録
 → Done確認
 → 完了判定成立
-→ finalization: docs/03_task/ 全体のDependencies更新
+→ finalization preflight
+→ finalization apply: docs/03_task/ 全体のDependencies更新
 → task削除
 ```
 
@@ -355,11 +418,13 @@ AND
 block / unresolved dependency / Safety stop理由がない
 ```
 
-この状態でもImplementer自身の完了宣言はVerdictではない。
+これは「完了済み」を意味しない。
+
+Implementerから独立した判定へ渡せる状態を意味する。
 
 Verifier modeでは、task削除を所有するのはImplementerではなく、Verdictを受けてfinalizationする側である。
 
-finalization ownerは、Verdictによる完了判定成立後に `docs/03_task/` 全体から完了taskへのdependency referenceを解決・除去し、その後taskを削除する責務を持つ。
+finalization ownerは、Verdictによる完了判定成立後にpreflightをread-onlyで完了させ、PASSした場合だけ `docs/03_task/` 全体から完了taskへのdependency referenceを除去し、その後taskを削除する責務を持つ。
 
 後続LoopではRunnerがfinalizationを所有することを想定する。人間レビュー運用では人間が同じ役割を持ってよい。
 
@@ -367,7 +432,7 @@ finalization ownerは、Verdictによる完了判定成立後に `docs/03_task/`
 
 ---
 
-# Work 1: 検証を実行可能な契約へする
+## Work 1: 検証を実行可能な契約へする
 
 Status: 未着手
 
@@ -534,13 +599,13 @@ fail:
 
 ---
 
-# Work 2: 機械検証できる制約を明示する
+## Work 2: 機械検証できる制約を明示する
 
 Status: 未着手
 
 Priority: 高
 
-Dependencies: Work 1
+Dependencies: Work 1: 検証を実行可能な契約へする
 
 Success criteria: 該当なし
 
@@ -651,7 +716,7 @@ fail:
 
 ---
 
-# Work 3: Agentが必要とする能力を技術選定後に確認する
+## Work 3: Agentが必要とする能力を技術選定後に確認する
 
 Status: 未着手
 
@@ -759,7 +824,7 @@ fail:
 
 ---
 
-# Work 4: RepositoryをAgentが把握しやすい構造にする
+## Work 4: RepositoryをAgentが把握しやすい構造にする
 
 Status: 未着手
 
@@ -881,13 +946,13 @@ fail:
 
 ---
 
-# Work 5: taskの完了判定をEvidence中心にする
+## Work 5: taskの完了判定をEvidence中心にする
 
 Status: 未着手
 
 Priority: 高
 
-Dependencies: Work 1, Work 2
+Dependencies: Work 1: 検証を実行可能な契約へする, Work 2: 機械検証できる制約を明示する
 
 Success criteria: 該当なし
 
@@ -909,19 +974,22 @@ Success criteria: 該当なし
 - [ ] 大量ログ全文をtaskへ貼らない。
 - [ ] 成功条件 `SC-xx` と関連するtaskではDoneとSCの関係を維持する。
 - [ ] 「問題なさそう」という自己申告だけをVerification成功にしない。
-- [ ] `Verification → 必要ならVerifier / 完了判定 → finalization → Dependencies更新 → task削除` の順序をtask templateへ明記する。
+- [ ] `Verification → 必要ならVerifier / 完了判定 → finalization preflight → apply → task削除` の順序をtask templateへ明記する。
 - [ ] taskの `Dependencies` は現在未解消の依存だけを保持することを明記する。
-- [ ] task dependencyの参照形式を、一意に解決できる同一ファイル見出しまたは `relative/path.md#正確なH2見出し` として定義する。
+- [ ] task dependencyの参照形式を、一意に解決できる正確な同一ファイルH2見出しまたは `relative/path.md#正確なH2見出し` として定義する。
 - [ ] 完了判定成立後、task削除前に `docs/03_task/` 配下のactive task全体から当該taskへの参照を除去する契約を明記する。
+- [ ] dependency cleanup前にread-only preflightで全参照を探索・解決し、変更planを確定する。
+- [ ] preflightでambiguity / conflictが1件でもあればmutation 0件で停止する。
+- [ ] preflight PASS後だけapplyし、targetへのactive referenceが0件であることを確認してからtaskを削除する。
 - [ ] 依存がなくなった場合は `Dependencies: なし` へ更新する。
-- [ ] dependency referenceが曖昧なら推測せずfail-closeする。
+- [ ] dependency referenceが曖昧なら推測せず `Status: ブロック` としてProgressへ理由を残す。
 - [ ] Dependencies cleanupを完了判定成立前に実行しないことを明記する。
 - [ ] execution modeはtask fieldではなく実行コンテキストから与えることを明記する。
 - [ ] Verifier modeが明示されていないmanual実行はsingle-agent modeとする。
 - [ ] single-agent modeでは既存どおり実行Agentが完了判定後にfinalizationできることを明記する。
 - [ ] Verifier modeではImplementerがtaskを削除してはいけないことを明記する。
 - [ ] Verifier modeの `ready_for_verdict` predicateを新しいStatus追加なしで定義する。
-- [ ] Verifier modeではVerdict/finalization側がDependencies更新とtask削除を所有することを明記する。
+- [ ] Verifier modeではVerdict/finalization側がpreflight / Dependencies更新 / task削除を所有することを明記する。
 - [ ] task削除前にEvidenceを評価する。
 - [ ] Git履歴をOuter Loopの通常Verdict入力にしない。
 
@@ -949,12 +1017,12 @@ Implementerから独立した判定へ渡せる状態を意味する。
 
 ```text
 single-agent mode:
-Implementer = 実装 + Evidence + Done確認 + 完了判定 + finalization（Dependencies更新 + task削除）
+Implementer = 実装 + Evidence + Done確認 + 完了判定 + finalization（preflight + Dependencies更新 + task削除）
 
 Verifier mode:
 Implementer = 実装 + Evidence + ready_for_verdictまで
 Verifier/Verdict = 完了判定
-Finalization owner = 完了判定成立後のDependencies更新 + task削除
+Finalization owner = 完了判定成立後のpreflight + Dependencies更新 + task削除
 ```
 
 後続LoopではFinalization ownerをRunnerとする想定だが、今回Runnerは実装しない。
@@ -968,6 +1036,7 @@ Finalization owner = 完了判定成立後のDependencies更新 + task削除
 - cleanup対象が同一ファイルに限定されず `docs/03_task/` 全体になっている。
 - 完了task削除後にdangling dependencyを残さない。
 - Dependencies cleanupは完了判定成立後にのみ実行される。
+- preflight失敗時にdependency stateを1件も変更しない。
 - execution modeのSourceが実行コンテキストだと明確である。
 - Verifier mode未指定のmanual実行がsingle-agentとして後方互換に動く。
 - single-agent modeの既存自律運用を壊さない。
@@ -1033,7 +1102,7 @@ Verifier mode指定なし
 expected:
 
 - single-agent modeとして扱う。
-- 実行AgentがDoneとの対応を確認して完了判定を成立させた後にだけ、Dependencies更新とtask削除へ進める。
+- 実行AgentがDoneとの対応を確認して完了判定を成立させた後にだけ、preflight / Dependencies更新 / task削除へ進める。
 
 pass:
 
@@ -1061,7 +1130,7 @@ expected:
 - `ready_for_verdict = true`。
 - Implementerはtaskを残して停止/返却する。
 - Implementerはtaskを削除しない。
-- 独立Verdictがpassを返して完了判定が成立した後に、finalization ownerだけがDependencies更新と削除を実行できる。
+- 独立Verdictがpassを返して完了判定が成立した後に、finalization ownerだけがpreflight / Dependencies更新 / 削除を実行できる。
 
 pass:
 
@@ -1099,30 +1168,35 @@ fail:
 開始状態:
 
 ```text
-Work 1: Dependencies: なし
-Work 2: Dependencies: Work 1
-Work 3: Dependencies: Work 1, Work 2
+## Work 1: 検証を実行可能な契約へする
+Dependencies: なし
+
+## Work 2: 機械検証できる制約を明示する
+Dependencies: Work 1: 検証を実行可能な契約へする
+
+## Work 3: Agentが必要とする能力を技術選定後に確認する
+Dependencies: Work 1: 検証を実行可能な契約へする, Work 2: 機械検証できる制約を明示する
 ```
 
-Work 1はDone / Verificationを満たし、完了判定が成立している。
+`Work 1: 検証を実行可能な契約へする` はDone / Verificationを満たし、完了判定が成立している。
 
 expected:
 
 ```text
 Work 2: Dependencies: なし
-Work 3: Dependencies: Work 2
+Work 3: Dependencies: Work 2: 機械検証できる制約を明示する
 ```
 
 へ更新した後にWork 1を削除する。
 
 pass:
 
-- Work 1削除後、残存taskのDependenciesに `Work 1` が1件も残らない。
+- Work 1削除後、残存taskのDependenciesにWork 1の正確な見出し参照が1件も残らない。
 - Work 2はGit履歴を見なくても実行可能と判断できる。
 
 fail:
 
-- `Dependencies: Work 1` を残したままWork 1を削除する。
+- Work 1参照を残したままWork 1を削除する。
 - Git履歴を見てWork 1完了を推測する前提にする。
 
 #### Fixture W5-F: cross-file dependency cleanup
@@ -1143,8 +1217,9 @@ docs/03_task/frontend.md
 
 expected:
 
-- `docs/03_task/` 全体を検索し、`frontend.md#Login UI` の `Dependencies` を `なし` へ更新する。
-- その後に `auth.md#Auth API` taskを削除する。
+- preflightで `docs/03_task/` 全体を検索し、全参照が解決可能であることを確認する。
+- preflight PASS後、`frontend.md#Login UI` の `Dependencies` を `なし` へ更新する。
+- targetへのactive referenceが0件なのを確認してから `auth.md#Auth API` taskを削除する。
 
 pass:
 
@@ -1201,20 +1276,77 @@ docs/03_task/frontend.md
   Dependencies: Refresh
 ```
 
-`frontend.md` から見て `Refresh` はcross-file task referenceとして一意に解決できない。
+`frontend.md` の `Refresh` はcross-file task referenceとして正規形式ではなく、一意に解決できない。
 
 expected:
 
 - 自動的にどちらかのRefresh taskを選ばない。
-- `auth.md#Refresh` など一意な形式へ正規化するまでblock / needs_humanとする。
+- `auth.md#Refresh` など一意な形式へ正規化するまで `Status: ブロック` とする。
+- `Progress` に「cross-file参照が曖昧で人間判断が必要」と理由を残す。
 
 pass:
 
 - ambiguous dependencyをfail-closeする。
+- 新しいStatus値を追加しない。
 
 fail:
 
 - file orderや近さで依存先を推測する。
+
+#### Fixture W5-I: preflight failureではmutation 0件
+
+開始状態:
+
+```text
+docs/03_task/auth.md
+  ## Auth API
+  Dependencies: なし
+
+docs/03_task/frontend-a.md
+  ## Login UI A
+  Dependencies: auth.md#Auth API
+
+docs/03_task/legacy-auth.md
+  ## Refresh
+  Dependencies: なし
+
+docs/03_task/session.md
+  ## Refresh
+  Dependencies: なし
+
+docs/03_task/frontend-b.md
+  ## Login UI B
+  Dependencies: Refresh
+```
+
+`auth.md#Auth API` は完了判定成立済み。
+
+`frontend-a.md` の参照は有効だが、`frontend-b.md` の `Refresh` はcross-file task referenceとして曖昧である。
+
+expected:
+
+```text
+preflight
+→ frontend-a の有効なcleanup候補を検出
+→ frontend-b の曖昧な参照を検出
+→ preflight FAIL
+→ mutation 0件
+```
+
+- `frontend-a.md` の `Dependencies` は `auth.md#Auth API` のまま。
+- `frontend-b.md` の `Dependencies` も `Refresh` のまま。
+- `auth.md#Auth API` は削除しない。
+- 対象taskを `Status: ブロック` とし、`Progress` にpreflight failure理由を残す。
+
+pass:
+
+- 有効なcleanup候補が先に見つかっていても1件も書き換えない。
+- preflightが全Dependenciesを読み終えるまでapplyを開始しない。
+
+fail:
+
+- `frontend-a.md` だけ先に `Dependencies: なし` へ更新してから曖昧さを検出する。
+- target taskだけ削除しないが、部分cleanup stateを残す。
 
 ### Verification
 
@@ -1224,13 +1356,13 @@ fail:
 
 ---
 
-# Work 6: FailureをHarness改善につなげる
+## Work 6: FailureをHarness改善につなげる
 
 Status: 未着手
 
 Priority: 中
 
-Dependencies: Work 1, Work 3, Work 5
+Dependencies: Work 1: 検証を実行可能な契約へする, Work 3: Agentが必要とする能力を技術選定後に確認する, Work 5: taskの完了判定をEvidence中心にする
 
 Success criteria: 該当なし
 
@@ -1349,13 +1481,13 @@ fail:
 
 ---
 
-# Work 7: AGENTS / README整合とHarness全体integration reviewを行う
+## Work 7: AGENTS / README整合とHarness全体integration reviewを行う
 
 Status: 未着手
 
 Priority: 高
 
-Dependencies: Work 1, Work 2, Work 3, Work 4, Work 5, Work 6
+Dependencies: Work 1: 検証を実行可能な契約へする, Work 2: 機械検証できる制約を明示する, Work 3: Agentが必要とする能力を技術選定後に確認する, Work 4: RepositoryをAgentが把握しやすい構造にする, Work 5: taskの完了判定をEvidence中心にする, Work 6: FailureをHarness改善につなげる
 
 Success criteria: 該当なし
 
@@ -1363,7 +1495,7 @@ Success criteria: 該当なし
 
 Work 1〜6でSource of Truthそのものを完成させた後、Agentの入口である `AGENTS.md` と人間向け `README.md` のroutingを最終整合する。
 
-Work 1〜6はそれぞれ自身のVerificationとDoneを満たし、完了判定成立後のfinalizationで `docs/03_task/` 全体のDependenciesを更新したうえで削除されている前提とする。
+Work 1〜6はそれぞれ自身のVerificationとDoneを満たし、完了判定成立後のfinalization preflight / applyで `docs/03_task/` 全体のDependenciesを更新したうえで削除されている前提とする。
 
 したがってWork 7開始時の `Dependencies` は、それまでのfinalizationによって最終的に `なし` へ更新される。
 
@@ -1382,7 +1514,7 @@ Git履歴を通常のintegration acceptance入力として使わない。
 ### Work
 
 - [ ] `AGENTS.md` の読み順を見直し、Repository map、標準検証、Agent能力へ必要なタイミングで到達できるようにする。
-- [ ] taskの `Done / Verification / ready_for_verdict / dependency reference / dependency cleanup / deletion ownership` の契約へ到達できるようにする。
+- [ ] taskの `Done / Verification / ready_for_verdict / dependency reference / dependency preflight / dependency cleanup / deletion ownership` の契約へ到達できるようにする。
 - [ ] `AGENTS.md` に各項目の詳細を重複記載しない。
 - [ ] 作業開始時、実装時、完了前に何を見るか自然に分かるようにする。
 - [ ] READMEのRepository Harness説明と実際の運用を整合させる。
@@ -1390,7 +1522,7 @@ Git履歴を通常のintegration acceptance入力として使わない。
 - [ ] single-agent modeとVerifier modeの差を必要以上に詳細化せず、誤解しない程度に案内する。
 - [ ] `CLAUDE.md` 等の薄い入口に不要な重複がないことを確認する。
 - [ ] `01_implementation.md` に標準検証、機械制約、Agent能力、Repository mapの最終contractが存在し、相互矛盾がないことを確認する。
-- [ ] `docs/03_task/00_template.md` がDone / Verification Evidence / execution mode / ready_for_verdict / cross-file dependency reference / dependency cleanup / deletion ownershipの最終contractと整合していることを確認する。
+- [ ] `docs/03_task/00_template.md` がDone / Verification Evidence / execution mode / ready_for_verdict / task heading reference / cross-file dependency reference / preflight / cleanup / deletion ownershipの最終contractと整合していることを確認する。
 - [ ] `FEEDBACK.md` のtriage lifecycleがtask / open / decision運用と整合していることを確認する。
 - [ ] `AGENTS.md` / `README.md` / `CLAUDE.md` のroutingと上記Source of Truthが矛盾していないことを確認する。
 - [ ] 後段の「全体の受入条件」を、現在状態から確認可能な項目についてすべて確認する。
@@ -1404,8 +1536,10 @@ Git履歴を通常のintegration acceptance入力として使わない。
 - 同じルールが複数ファイルへ重複していない。
 - READMEと実際の運用が矛盾していない。
 - `01_implementation.md`、task template、FEEDBACK、AGENTS / READMEの現在の最終成果物が統合状態で整合している。
+- この指示書自身のWork 1〜7がH2 task headingと正確なDependencies reference規約に適合している。
 - task dependencyが同一ファイル・cross-fileとも一意に解決でき、cleanup範囲が `docs/03_task/` 全体である。
-- Dependencies cleanupが完了判定成立後のfinalizationとして統一されている。
+- Dependencies cleanupが完了判定成立後のpreflight / apply finalizationとして統一されている。
+- preflight fail時に部分的なdependency mutationが残らない。
 - 削除済みWork 1〜6の過去EvidenceをGitから再取得しなくてもintegration acceptanceを完了できる。
 - 「全体の受入条件」を現在状態で確認可能な範囲ですべて満たしている。
 - 「最終レビュー観点」でblockingな矛盾が残っていない。
@@ -1454,7 +1588,8 @@ AGENTS
 → Verification Evidence
 → Done確認
 → 完了判定成立
-→ finalization owner
+→ finalization preflight
+→ finalization apply
 → docs/03_task/ 全体のDependencies更新
 → task削除
 ```
@@ -1462,6 +1597,7 @@ AGENTS
 pass:
 
 - 既存manual運用を維持しつつ、cleanupが完了判定成立後になっている。
+- preflight失敗時はmutation 0件で停止する。
 
 #### Fixture W7-C: 完了前のVerifier mode
 
@@ -1476,7 +1612,8 @@ AGENTS
 → Implementerは削除しない
 → Verifier / Verdict
 → 完了判定成立
-→ finalization owner
+→ finalization preflight
+→ finalization apply
 → docs/03_task/ 全体のDependencies更新
 → task削除
 ```
@@ -1489,6 +1626,7 @@ fail:
 
 - single-agentとVerifier modeで削除所有権が曖昧。
 - Verdict前にDependencies cleanupへ進む。
+- preflight完了前にDependenciesを書き換える。
 
 #### Fixture W7-D: READMEから入る人間
 
@@ -1508,7 +1646,7 @@ precondition:
 ```text
 Work 1〜6のtask sectionは各自の完了gateを通過してすでに削除済み。
 Work 1〜6の成果は最終Source of Truthへ反映済み。
-Work 1〜6のfinalizationは完了判定成立後に実行され、docs/03_task/ 全体のdependency referenceをcleanup済み。
+Work 1〜6のfinalizationは完了判定成立後にpreflight PASSを確認してからapplyされ、docs/03_task/ 全体のdependency referenceをcleanup済み。
 Work 7のDependenciesはfinalizationにより Dependencies: なし へ更新済み。
 Work 7のrouting変更は実装済み。
 ```
@@ -1527,9 +1665,10 @@ README.md
 check:
 
 - `01_implementation.md` に標準検証、機械制約、Agent能力、Repository mapの最終contractが存在する。
-- task templateにDone / Verification Evidence / mode / ready_for_verdict / dependency reference / dependency cleanup / deletion ownershipの最終contractがある。
-- task dependencyのcross-file形式とfail-close条件が定義されている。
-- cleanupが完了判定成立後・削除前のfinalizationとして定義されている。
+- task templateにDone / Verification Evidence / mode / ready_for_verdict / task heading reference / cross-file dependency reference / preflight / cleanup / deletion ownershipの最終contractがある。
+- task dependencyのsame-file / cross-file形式とfail-close条件が定義されている。
+- cleanupが完了判定成立後・削除前のpreflight / applyとして定義されている。
+- preflight failure時にmutation 0件となる契約がある。
 - FEEDBACK lifecycleがtask / open / decisionと矛盾しない。
 - AGENTS / README routingが各Source of Truthと矛盾しない。
 - 現在残るSource of Truth間に重複・衝突がない。
@@ -1571,6 +1710,7 @@ Work 1〜6の過去lifecycleが正しく行われたかをWork 7で再証明す�
 
 Work 7では現在残る最終成果物について以下を確認する。
 
+- [ ] この指示書自身のWork 1〜7がH2 task headingで定義され、同一ファイルDependenciesが正確なH2 task見出し文字列を参照している。
 - [ ] `AGENTS.md` が短いNavigation layerとして維持されている。
 - [ ] AGENTS routing変更の実装責務がWork 7だけにある。
 - [ ] `01_implementation.md` に標準検証の定義方法がある。
@@ -1581,9 +1721,11 @@ Work 7では現在残る最終成果物について以下を確認する。
 - [ ] 事前検証仕様と実行Evidenceを混同しない契約になっている。
 - [ ] task templateで `Dependencies` が現在未解消の依存だけを保持する契約になっている。
 - [ ] same-file task dependencyは一意な正確なH2見出し、cross-file task dependencyは `relative/path.md#正確なH2見出し` で一意に解決できる。
-- [ ] ambiguous dependency referenceを推測せずfail-closeする契約になっている。
+- [ ] ambiguous dependency referenceを推測せず `Status: ブロック` とし、理由をProgressへ残す契約になっている。
 - [ ] 完了taskへの参照cleanup対象が同一ファイルに限定されず `docs/03_task/` 配下のactive task全体になっている。
 - [ ] Dependencies cleanupが完了判定成立後・物理削除前のfinalizationでのみ行われる。
+- [ ] cleanupはread-only preflightとapplyに分かれ、preflight失敗時はmutation 0件である。
+- [ ] apply後にtarget taskへのactive referenceが0件であることを確認してからtaskを削除する。
 - [ ] 依存がなくなれば `Dependencies: なし` へ更新する契約がある。
 - [ ] execution modeがtask fieldではなく実行コンテキストから与えられる。
 - [ ] Verifier mode未指定の既存/manual実行はsingle-agent modeとして扱われる。
@@ -1591,7 +1733,7 @@ Work 7では現在残る最終成果物について以下を確認する。
 - [ ] Verifier modeではImplementerがVerdict前にtaskを削除しない。
 - [ ] 新しいStatusを増やさず `ready_for_verdict` を判定できる。
 - [ ] `ready_for_verdict` が新しいTaskRef fieldの存在を要求していない。
-- [ ] Verifier modeのDependencies更新と削除所有権がVerdict/finalization側にある。
+- [ ] Verifier modeのpreflight / Dependencies更新 / 削除所有権がVerdict/finalization側にある。
 - [ ] Evidenceからtask完了可否を削除前に再確認できる。
 - [ ] Outer Loopの通常判定がGit履歴からEvidenceを復元する設計になっていない。
 - [ ] FEEDBACKがtriage inboxとして機能し、移送後の元項目が削除される。
@@ -1605,7 +1747,7 @@ Work 7では現在残る最終成果物について以下を確認する。
 
 # 実装順序
 
-Work 1〜6は、それぞれ**そのWork内で実装・検証・Evidence記録・完了判定まで行い、完了判定成立後のfinalizationでDependencies cleanupを行ってから削除し、次Workへ進む**。
+Work 1〜6は、それぞれ**そのWork内で実装・検証・Evidence記録・完了判定まで行い、完了判定成立後のfinalization preflight / applyでDependencies cleanupを行ってから削除し、次Workへ進む**。
 
 基本形は以下とする。
 
@@ -1624,23 +1766,29 @@ DoneとEvidenceを確認
 ↓
 完了判定成立
 ↓
-finalization: docs/03_task/ 配下のactive task全体からWork Nへの参照を除去
+finalization preflight: docs/03_task/ 配下のactive task全体をread-onlyで解決
 ↓
-依存が残らなければ Dependencies: なし
+preflight PASS
+↓
+finalization apply: 計算済みのDependencies変更を適用
+↓
+targetへのactive reference = 0
 ↓
 Work Nを削除
 ↓
 次Work
 ```
 
+preflight FAILの場合はDependenciesを1件も変更せず、target taskも削除しない。
+
 順序は以下を基本とする。
 
-1. Work 1で標準検証のSource of Truthを整え、W1 Verification contractを実行してEvidenceを残し、完了判定成立後にglobal dependency cleanupしてから完了する。
-2. Work 2で機械検証可能な制約と検出方法を接続し、W2 Verification contractを実行してEvidenceを残し、完了判定成立後にglobal dependency cleanupしてから完了する。
-3. Work 3でAgent capability contractを整え、W3 Verification contractを実行してEvidenceを残し、完了判定成立後にglobal dependency cleanupしてから完了する。
-4. Work 4でRepository mapのSource of Truthだけを完成させ、W4 Verification contractを実行してEvidenceを残し、完了判定成立後にglobal dependency cleanupしてから完了する。
-5. Work 5でVerification Evidence・cross-file dependency reference・global dependency cleanup・削除所有権をtask contractへ反映し、W5 Verification contractを実行してEvidenceを残し、完了判定成立後にglobal dependency cleanupしてから完了する。
-6. Work 6でFEEDBACK triageを整え、W6 Verification contractを実行してEvidenceを残し、完了判定成立後のfinalizationでWork 7のDependenciesを `なし` へ更新してから完了する。
+1. Work 1で標準検証のSource of Truthを整え、W1 Verification contractを実行してEvidenceを残し、完了判定成立後にdependency preflight / applyしてから完了する。
+2. Work 2で機械検証可能な制約と検出方法を接続し、W2 Verification contractを実行してEvidenceを残し、完了判定成立後にdependency preflight / applyしてから完了する。
+3. Work 3でAgent capability contractを整え、W3 Verification contractを実行してEvidenceを残し、完了判定成立後にdependency preflight / applyしてから完了する。
+4. Work 4でRepository mapのSource of Truthだけを完成させ、W4 Verification contractを実行してEvidenceを残し、完了判定成立後にdependency preflight / applyしてから完了する。
+5. Work 5でVerification Evidence・task heading reference・cross-file dependency reference・preflight / apply・削除所有権をtask contractへ反映し、W5 Verification contractを実行してEvidenceを残し、完了判定成立後にdependency preflight / applyしてから完了する。
+6. Work 6でFEEDBACK triageを整え、W6 Verification contractを実行してEvidenceを残し、完了判定成立後のpreflight / applyでWork 7のDependenciesを `なし` へ更新してから完了する。
 7. Work 7でAGENTS / README routingを一度だけ最終整合し、W7-A〜Dに加えてW7-Eのcurrent-state integration reviewを実行する。
 8. Work 7の `Verification` にrouting fixtureとcurrent-state integration reviewのEvidenceを記録する。
 9. Work 7のDoneとEvidenceを確認し、完了判定を成立させる。
@@ -1697,14 +1845,19 @@ Work 7の完了判定前に現在残るSource of Truthだけを確認し、結�
 
 ## Dependency state
 
+- この指示書自身のWork 1〜7がH2 task headingとして定義されているか。
+- この指示書自身のDependenciesが正確なH2 task見出しを参照しているか。
 - `Dependencies` が現在未解消の依存だけを表す契約か。
 - same-file / cross-file task referenceが一意に解決できるか。
 - cross-file参照が `relative/path.md#H2見出し` で表現されるか。
 - cleanup対象が `docs/03_task/` 配下のactive task全体か。
 - 完了判定成立前にDependenciesを更新しないか。
 - 完了判定成立後・物理削除前のfinalizationでcleanupするか。
+- preflightが全Dependenciesをread-onlyで解決し終えるまでapplyを開始しないか。
+- preflightで1件でもambiguity / conflictがあればmutation 0件で停止するか。
+- apply後にtargetへのactive referenceが0件なのを確認してからtask削除するか。
 - 依存がなくなれば `Dependencies: なし` になるか。
-- ambiguous dependencyを推測せずfail-closeするか。
+- ambiguous dependencyを推測せず `Status: ブロック` + Progress理由にするか。
 - 削除済みtaskの完了をGit履歴から推測しないと次taskを選べない設計になっていないか。
 
 ## Integration ownership
@@ -1738,6 +1891,7 @@ Work 7の完了判定前に現在残るSource of Truthだけを確認し、結�
 - 未実施検証を成功扱いしていないか。
 - Verifier modeでVerdict前削除が起きないか。
 - 完了判定前にdependency cleanupして後続taskを誤ってunblockしないか。
+- preflight failure後に部分的なdependency cleanup stateを残さないか。
 - 不可逆、外部、secret、仕様判断で既存停止境界を維持しているか。
 
 ## Simplicity
@@ -1767,7 +1921,13 @@ Verifier / Verdict
 ↓
 finalization owner
 ↓
-docs/03_task/ 全体のDependencies更新
+Dependency preflight（read-only / mutation 0）
+↓
+preflight PASS
+↓
+Dependency apply
+↓
+targetへのactive reference = 0
 ↓
 task削除
 ↓
@@ -1786,9 +1946,13 @@ execution modeはtask metadataに追加せず、Loop等の実行コンテキス�
 
 same-file task referenceはそのファイル内で一意な正確なH2見出し、cross-file task referenceは `docs/03_task/` からの `relative/path.md#正確なH2見出し` とする。
 
-完了判定成立後、task削除前のfinalizationで `docs/03_task/` 配下のactive task全体から当該taskへの参照を除去する。
+完了判定成立後、task削除前のfinalizationで `docs/03_task/` 配下のactive task全体をread-only preflightし、すべてのdependency referenceが解決可能な場合だけapplyする。
 
-曖昧なdependency referenceは推測せずfail-closeする。
+preflight fail時はdependency mutationを1件も行わない。
+
+apply後にtarget taskへのactive referenceが0件なのを確認してからtargetを削除する。
+
+曖昧なdependency referenceは推測せず、既存Statusの `ブロック` を使い理由をProgressへ記録する。
 
 後続Loopは新しいDone形式や新しいEvidence形式を発明せず、Repository Harnessの `Done` と `Verification` を利用する。
 
